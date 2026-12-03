@@ -117,3 +117,67 @@ fn video_without_audio_has_a_clear_error() {
     assert!(stderr.contains("no audio stream"), "{stderr}");
     assert!(!stderr.contains("Stream map"), "{stderr}");
 }
+
+/// The progress line is only drawn when stderr is a terminal, so run the
+/// binary under `script(1)`, which gives it a pseudo-terminal. 30 s with the
+/// tone on for 1.3 s of every 2 s gives 15 kept spans, above the 12-span
+/// filter-graph limit, so the per-segment counter is exercised.
+#[cfg(target_os = "linux")]
+#[test]
+fn render_progress_is_drawn_on_a_terminal() {
+    if !tools_available("render_progress_is_drawn_on_a_terminal") {
+        return;
+    }
+    let has_script = Command::new("script")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if !has_script {
+        eprintln!("skipping render_progress_is_drawn_on_a_terminal: script(1) not installed");
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let input = directory.path().join("bursts.mp4");
+    let output = directory.path().join("bursts-cut.mp4");
+    ffmpeg(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x90:rate=25:duration=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc='0.5*sin(2*PI*300*t)*lt(mod(t,2),1.3)':s=48000:d=30",
+            "-pix_fmt",
+            "yuv420p",
+            "-shortest",
+        ],
+        &input,
+    );
+    let command = format!(
+        "{BINARY} {} -o {}",
+        input.to_str().unwrap(),
+        output.to_str().unwrap()
+    );
+    let result = Command::new("script")
+        .args(["-qec", &command, "/dev/null"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let screen = String::from_utf8_lossy(&result.stdout);
+    assert!(result.status.success(), "{screen}");
+    assert!(screen.contains("rendering: segment"), "{screen}");
+    assert!(screen.contains("/15 (100%)"), "{screen}");
+    assert!(output.is_file());
+
+    // Without a terminal (stderr piped) nothing is drawn.
+    let piped = Command::new(BINARY)
+        .args([input.to_str().unwrap(), "-o", output.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(piped.status.success());
+    assert!(!String::from_utf8_lossy(&piped.stderr).contains("rendering:"));
+}

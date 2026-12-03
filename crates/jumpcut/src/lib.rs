@@ -429,7 +429,13 @@ impl ProgressMeter {
             clippy::cast_sign_loss,
             reason = "fraction is clamped to 0..=1"
         )]
-        let percent = (progress.fraction.clamp(0.0, 1.0) * 100.0).floor() as u32;
+        let percent = if progress.segments_done >= progress.segments_total {
+            100
+        } else {
+            // Floored, so 100% only shows once everything is encoded (the
+            // fraction is a float sum that can stop just short of 1.0).
+            ((progress.fraction.clamp(0.0, 1.0) * 100.0).floor() as u32).min(99)
+        };
         let Ok(mut last) = self.last.lock() else {
             return;
         };
