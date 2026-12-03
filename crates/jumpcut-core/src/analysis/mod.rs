@@ -69,8 +69,16 @@ pub enum AnalysisError {
         actual: usize,
     },
     /// No audio stream was available for analysis.
-    #[error("media file has no audio streams to analyse")]
+    #[error("input has no audio stream; nothing to analyse")]
     NoAudioStreams,
+    /// `--audio-stream N` named a stream the input does not have.
+    #[error("audio stream {requested} does not exist; the input has {available}")]
+    AudioStreamOutOfRange {
+        /// Requested audio-relative stream index.
+        requested: u32,
+        /// Number of audio streams in the input.
+        available: usize,
+    },
     /// ffprobe failed.
     #[error(transparent)]
     Probe(#[from] crate::ffprobe::ProbeError),

@@ -94,12 +94,22 @@ pub fn analyze_file(
     config: AnalysisConfig,
 ) -> Result<Analysis, AnalysisError> {
     let info = probe_file(input)?;
+    // Check before spawning the decoder: ffmpeg's own message for a missing
+    // stream (`Stream map '' matches no streams`) is opaque.
+    if info.audio.is_empty() {
+        return Err(AnalysisError::NoAudioStreams);
+    }
     let indices: Vec<u32> = match selection {
-        StreamSelection::Single(index) => vec![index],
-        StreamSelection::CombineMax => {
-            if info.audio.is_empty() {
-                return Err(AnalysisError::NoAudioStreams);
+        StreamSelection::Single(index) => {
+            if usize::try_from(index).map_or(true, |index| index >= info.audio.len()) {
+                return Err(AnalysisError::AudioStreamOutOfRange {
+                    requested: index,
+                    available: info.audio.len(),
+                });
             }
+            vec![index]
+        }
+        StreamSelection::CombineMax => {
             #[allow(
                 clippy::cast_possible_truncation,
                 reason = "audio stream counts are small"
