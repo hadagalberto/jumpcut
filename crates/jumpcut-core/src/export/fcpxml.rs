@@ -39,10 +39,20 @@ pub fn export(context: &ExportContext<'_>) -> Result<String, ExportError> {
     // src=...> and the format is an IDREF attribute on <asset>. A `src`
     // attribute on <asset> or a `<format>` child was removed in 1.9 and is
     // rejected by Apple's 1.10 DTD (see tests/fixtures/FCPXMLv1_10.dtd).
+    // The asset's `start` is the media's own start timecode (zero when it has
+    // none), and asset-clip `start` values are in that same media time. The
+    // asset duration is the frame-aligned end of the plan, because FCP
+    // requires every time value to fall on an edit-frame boundary.
+    let offset = context.source_offset();
     let _ = writeln!(
         out,
-        "    <asset id=\"rAsset1\" name=\"{source_name}\" start=\"0s\" duration=\"{}\" hasVideo=\"1\" hasAudio=\"1\" format=\"rFmt1\">",
-        rational_seconds(context.analysis.plan.source_duration)
+        "    <asset id=\"rAsset1\" name=\"{source_name}\" start=\"{}\" duration=\"{}\" hasVideo=\"1\" hasAudio=\"1\" format=\"rFmt1\">",
+        if offset.is_zero() {
+            "0s".to_owned()
+        } else {
+            rational_seconds(offset)
+        },
+        rational_seconds(context.analysis.plan.timeline_end)
     );
     let _ = writeln!(
         out,
@@ -65,7 +75,7 @@ pub fn export(context: &ExportContext<'_>) -> Result<String, ExportError> {
             out,
             "            <asset-clip ref=\"rAsset1\" offset=\"{}\" start=\"{}\" duration=\"{}\" name=\"{source_name} {}\" tcFormat=\"{tc_format}\">",
             rational_seconds(clip.record_start),
-            rational_seconds(clip.source_start),
+            rational_seconds(offset + clip.source_start),
             rational_seconds(clip.record_duration()),
             clip.index + 1
         );

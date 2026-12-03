@@ -46,6 +46,7 @@ expression: "snapshot(ExportFormat::Premiere)"
               </rate>
               <timecode>
                 <string>00:00:00:00</string>
+                <frame>0</frame>
                 <rate>
                   <timebase>30</timebase>
                   <ntsc>FALSE</ntsc>

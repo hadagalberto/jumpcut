@@ -14,7 +14,6 @@
 //! The independent hierarchy and value checks live in `tests/nle_schema.rs`.
 
 use crate::export::{ExportContext, ExportError, PRODUCT_NAME, file_url, xml_escape};
-use crate::rational::Rational;
 use std::fmt::Write;
 
 /// Id shared by the single media definition and all clip references.
@@ -40,8 +39,9 @@ pub fn export(context: &ExportContext<'_>) -> Result<String, ExportError> {
     let name = xml_escape(&context.source_name());
     let total_frames = context.frames(context.output_duration());
     // The source timecode belongs to the media file, not to a particular clip.
-    // It is emitted once, at frame zero, in the sequence's drop-frame mode.
-    let source_tc = context.timecode(Rational::ZERO)?.format();
+    // It is emitted once: the media's start timecode (frame zero when it has
+    // none). Clip <in>/<out> stay media-relative, as the xmeml docs require.
+    let source_tc = context.timecode(context.source_offset())?.format();
     let tc_format = if context.drop_frame { "DF" } else { "NDF" };
 
     let mut out = String::new();
@@ -156,6 +156,11 @@ fn clip_items(
             out.push_str(&rate_block("              ", rate, ntsc));
             let _ = writeln!(out, "              <timecode>");
             let _ = writeln!(out, "                <string>{source_tc}</string>");
+            let _ = writeln!(
+                out,
+                "                <frame>{}</frame>",
+                context.frames(context.source_offset())
+            );
             out.push_str(&rate_block("                ", rate, ntsc));
             let _ = writeln!(
                 out,

@@ -47,6 +47,8 @@ pub fn export(context: &ExportContext<'_>) -> Result<String, ExportError> {
         "version": 1,
         "source": context.source.to_string_lossy(),
         "source_duration": rational_seconds(context.analysis.plan.source_duration),
+        "timeline_end": rational_seconds(context.analysis.plan.timeline_end),
+        "source_timecode": context.source_timecode.as_ref().map(|timecode| timecode.label.clone()),
         "frame_rate": context.frame_rate.to_string(),
         "drop_frame": context.drop_frame,
         "threshold_dbfs": context.analysis.thresholds.base_dbfs,

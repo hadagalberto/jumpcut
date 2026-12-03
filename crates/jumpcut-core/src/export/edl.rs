@@ -27,9 +27,13 @@ pub fn export(context: &ExportContext<'_>) -> Result<String, ExportError> {
         "TITLE: {PRODUCT_NAME} - {}\n{frame_code}\n\n",
         context.source_name()
     );
+    // Source columns are media timecode: a camera file that starts at
+    // 01:00:00:00 must be referenced from there, or NLEs cannot conform it.
+    // Record columns describe the new timeline and start at zero.
+    let offset = context.source_offset();
     for clip in context.clips() {
-        let source_in = context.timecode(clip.source_start)?.format();
-        let source_out = context.timecode(clip.source_end)?.format();
+        let source_in = context.timecode(offset + clip.source_start)?.format();
+        let source_out = context.timecode(offset + clip.source_end)?.format();
         let record_in = context.timecode(clip.record_start)?.format();
         let record_out = context.timecode(clip.record_end)?.format();
         let _ = writeln!(

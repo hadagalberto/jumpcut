@@ -31,6 +31,9 @@ pub fn export(context: &ExportContext<'_>) -> Result<String, ExportError> {
     let zero = rational_time(0, rate);
     let name = format!("{} - {PRODUCT_NAME}", context.source_name());
     let source_duration = context.frames(context.analysis.plan.source_duration);
+    // Media time starts at the source timecode; OTIO source ranges and the
+    // reference's available range are both expressed in media time.
+    let offset = context.frames(context.source_offset());
 
     // The OTIO serialized schema puts media references in a keyed map on
     // Clip.2 (`media_references` + `active_media_reference_key`); the singular
@@ -41,7 +44,7 @@ pub fn export(context: &ExportContext<'_>) -> Result<String, ExportError> {
     let mut audio = Vec::new();
     for clip in context.clips() {
         let clip_name = format!("{} {}", context.source_name(), clip.index + 1);
-        let start = rational_time(context.frames(clip.source_start), rate);
+        let start = rational_time(offset + context.frames(clip.source_start), rate);
         let duration = rational_time(context.frames(clip.record_duration()), rate);
         let source_length = rational_time(source_duration, rate);
         let mut effects = Vec::new();
@@ -73,7 +76,7 @@ pub fn export(context: &ExportContext<'_>) -> Result<String, ExportError> {
                     "target_url": file_url(context.source),
                     "available_range": {
                         "OTIO_SCHEMA": "TimeRange.1",
-                        "start_time": rational_time(0, rate),
+                        "start_time": rational_time(offset, rate),
                         "duration": source_length,
                     },
                     "metadata": {},

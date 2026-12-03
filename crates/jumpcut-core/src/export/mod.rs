@@ -15,6 +15,7 @@ use serde::Serialize;
 use thiserror::Error;
 
 use crate::analysis::Analysis;
+use crate::ffprobe::StartTimecode;
 use crate::rational::{FrameRate, Rational};
 use crate::timecode::{Timecode, TimecodeError};
 
@@ -160,11 +161,11 @@ pub struct ExportContext<'a> {
     pub video: VideoInfo,
     /// Whether the source actually has a video stream (audio-only files do not).
     pub has_video: bool,
-    /// Source start timecode as a frame offset at [`Self::frame_rate`].
+    /// Start timecode declared by the source media, if any.
     ///
     /// Camera and broadcast media commonly start at `01:00:00:00`; exporters
     /// add this offset to source positions so NLEs can conform the media.
-    pub source_timecode_frames: u64,
+    pub source_timecode: Option<StartTimecode>,
 }
 
 impl<'a> ExportContext<'a> {
@@ -180,7 +181,7 @@ impl<'a> ExportContext<'a> {
             drop_frame: frame_rate.drop_frames_per_minute().is_some(),
             video: VideoInfo::DEFAULT,
             has_video: true,
-            source_timecode_frames: 0,
+            source_timecode: None,
         }
     }
 
@@ -199,8 +200,24 @@ impl<'a> ExportContext<'a> {
             drop_frame,
             video: VideoInfo::DEFAULT,
             has_video: true,
-            source_timecode_frames: 0,
+            source_timecode: None,
         }
+    }
+
+    /// Attaches the start timecode read by ffprobe.
+    #[must_use]
+    pub fn with_source_timecode(mut self, timecode: Option<StartTimecode>) -> Self {
+        self.source_timecode = timecode;
+        self
+    }
+
+    /// Source time of the first media sample: the start timecode as exact
+    /// seconds, or zero when the media declares none.
+    #[must_use]
+    pub fn source_offset(&self) -> Rational {
+        self.source_timecode
+            .as_ref()
+            .map_or(Rational::ZERO, StartTimecode::seconds)
     }
 
     /// Attaches the source video characteristics read by ffprobe.

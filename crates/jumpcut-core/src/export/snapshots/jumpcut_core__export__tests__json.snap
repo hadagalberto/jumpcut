@@ -50,6 +50,8 @@ expression: "snapshot(ExportFormat::Json)"
   "removed_duration": "2/1s",
   "source": "/media/input.mp4",
   "source_duration": "7/1s",
+  "source_timecode": null,
   "threshold_dbfs": -35.0,
+  "timeline_end": "7/1s",
   "version": 1
 }

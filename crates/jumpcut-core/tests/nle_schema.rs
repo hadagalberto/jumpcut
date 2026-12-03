@@ -1285,3 +1285,224 @@ fn otio_output_validates_against_official_serialized_schema() {
     let errors = validate_otio_document(&json_text);
     assert!(errors.is_empty(), "{}", errors.join("\n"));
 }
+
+// ---------------------------------------------------------------------------
+// Improvement items 2 and 3: source timecode and frame-aligned timelines.
+// The arithmetic below (rationals, SMPTE labels) is written out in the test
+// rather than borrowed from jumpcut's `Rational`/`Timecode` types.
+// ---------------------------------------------------------------------------
+
+/// Parses an FCPXML time (`N/Ds`, `Ns` or `0s`) into a reduced-free pair.
+fn fcpxml_time(text: &str) -> (i128, i128) {
+    let body = text
+        .strip_suffix('s')
+        .unwrap_or_else(|| panic!("FCPXML time without `s`: {text}"));
+    match body.split_once('/') {
+        Some((num, den)) => (num.parse().unwrap(), den.parse().unwrap()),
+        None => (body.parse().unwrap(), 1),
+    }
+}
+
+/// Whether `num/den` seconds is a whole number of frames at `rate_num/rate_den`.
+const fn is_whole_frames((num, den): (i128, i128), (rate_num, rate_den): (i128, i128)) -> bool {
+    (num * rate_num) % (den * rate_den) == 0
+}
+
+/// SMPTE 12M label to elapsed frames. Drop-frame skips `drop` labels at the
+/// start of every minute except each tenth (2 for 29.97, 4 for 59.94).
+fn label_frames(label: &str, nominal: i128, drop: Option<i128>) -> i128 {
+    let parts: Vec<i128> = label
+        .split([':', ';'])
+        .map(|part| part.parse().unwrap())
+        .collect();
+    let minutes = parts[0] * 60 + parts[1];
+    let index = (minutes * 60 + parts[2]) * nominal + parts[3];
+    match drop {
+        Some(drop) => index - drop * (minutes - minutes / 10),
+        None => index,
+    }
+}
+
+fn attribute_times<'a>(document: &'a Document<'a>, elements: &[&str]) -> Vec<(String, String)> {
+    let mut times = Vec::new();
+    for node in document.descendants().filter(|node| node.is_element()) {
+        if !elements.contains(&node.tag_name().name()) {
+            continue;
+        }
+        for attribute in ["offset", "start", "duration"] {
+            if let Some(value) = node.attribute(attribute) {
+                times.push((
+                    format!("{}@{attribute}", node.tag_name().name()),
+                    value.to_owned(),
+                ));
+            }
+        }
+    }
+    times
+}
+
+fn one_hour_drop_frame() -> jumpcut_core::StartTimecode {
+    // SMPTE drop-frame at 30000/1001: 01:00:00;00 is 60 * 60 * 30 = 108000
+    // labels minus 2 dropped labels in 54 of the 60 minutes = 107892 frames.
+    jumpcut_core::StartTimecode {
+        label: "01:00:00;00".to_owned(),
+        frames: 107_892,
+        frame_rate: FrameRate::NTSC_2997,
+        drop_frame: true,
+    }
+}
+
+#[test]
+fn source_timecode_offsets_every_exporter() {
+    let analysis = fixture();
+    let context = context(&analysis, FrameRate::NTSC_2997, true)
+        .with_source_timecode(Some(one_hour_drop_frame()));
+
+    // EDL: the source columns start at the media timecode, the record
+    // columns at zero.
+    let edl = export(&context, ExportFormat::Edl).unwrap();
+    let first = edl
+        .lines()
+        .find(|line| line.starts_with("001 "))
+        .expect("event 001");
+    let columns: Vec<&str> = first.split_whitespace().collect();
+    assert_eq!(columns[4], "01:00:00;00", "{first}");
+    assert_eq!(columns[6], "00:00:00;00", "{first}");
+
+    // FCPXML: asset@start is 107892 frames of 1001/30000 s, exactly.
+    let xml = export(&context, ExportFormat::Fcpxml).unwrap();
+    assert!(validate_fcpxml(&xml).is_empty(), "{xml}");
+    let document = parse_xml(&xml);
+    let asset = document
+        .descendants()
+        .find(|node| node.has_tag_name("asset"))
+        .unwrap();
+    let (num, den) = fcpxml_time(asset.attribute("start").unwrap());
+    assert_eq!(
+        num * 30_000,
+        107_892 * 1_001 * den,
+        "asset@start {num}/{den}"
+    );
+    for clip in document
+        .descendants()
+        .filter(|node| node.has_tag_name("asset-clip"))
+    {
+        let (clip_num, clip_den) = fcpxml_time(clip.attribute("start").unwrap());
+        assert!(
+            clip_num * den >= num * clip_den,
+            "asset-clip@start {clip_num}/{clip_den} precedes the asset start"
+        );
+    }
+
+    // xmeml: the file timecode names the media's first frame.
+    let premiere = export(&context, ExportFormat::Premiere).unwrap();
+    let document = parse_xml(&premiere);
+    let timecode = document
+        .descendants()
+        .find(|node| node.has_tag_name("timecode"))
+        .unwrap();
+    assert_eq!(child(timecode, "string").map(text), Some("01:00:00;00"));
+    assert_eq!(child(timecode, "frame").map(text), Some("107892"));
+    assert!(check_premiere(&premiere).is_empty());
+
+    // OTIO: media time (available range and source ranges) starts there too.
+    let otio: Value = serde_json::from_str(&export(&context, ExportFormat::Otio).unwrap()).unwrap();
+    let clip = &otio["tracks"]["children"][0]["children"][0];
+    let reference = &clip["media_references"]["DEFAULT_MEDIA"];
+    assert_eq!(reference["available_range"]["start_time"]["value"], 107_892);
+    assert_eq!(clip["source_range"]["start_time"]["value"], 107_892);
+
+    // JSON names the label.
+    let json: Value = serde_json::from_str(&export(&context, ExportFormat::Json).unwrap()).unwrap();
+    assert_eq!(json["source_timecode"], "01:00:00;00");
+}
+
+const RATES: [(i128, i128); 5] = [
+    (24_000, 1_001),
+    (25, 1),
+    (30_000, 1_001),
+    (30, 1),
+    (60_000, 1_001),
+];
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn every_fcpxml_time_is_a_whole_frame(
+        rate_index in 0_usize..RATES.len(),
+        levels in proptest::collection::vec(proptest::bool::ANY, 4..60),
+        tail_hundredths in 0_i128..100,
+        offset_frames in proptest::option::of(0_u64..200_000),
+    ) {
+        let (rate_num, rate_den) = RATES[rate_index];
+        let rate = FrameRate::new(rate_num, rate_den).unwrap();
+        // 0.1 s loudness frames; the source duration adds a tail that is
+        // usually not a whole number of video frames.
+        let hop = Rational::new(1, 10).unwrap();
+        let frames: Vec<jumpcut_core::analysis::AudioFrame> = levels
+            .iter()
+            .enumerate()
+            .map(|(index, &speech)| jumpcut_core::analysis::AudioFrame {
+                index: index as u64,
+                start: Rational::new(index as i128, 10).unwrap(),
+                duration: hop,
+                window_duration: hop,
+                rms_dbfs: if speech { -6.0 } else { -100.0 },
+                peak_dbfs: if speech { -6.0 } else { -100.0 },
+            })
+            .collect();
+        let duration = Rational::new(levels.len() as i128 * 10 + tail_hundredths, 100).unwrap();
+        let config = AnalysisConfig {
+            frame_rate: Some(rate),
+            min_silence: Rational::new(1, 10).unwrap(),
+            min_clip: Rational::new(1, 10).unwrap(),
+            ..AnalysisConfig::default()
+        };
+        let analysis = analyze_frames(&frames, &config, duration, 48_000).unwrap();
+        let drop = rate.drop_frames_per_minute().is_some();
+        let timecode = offset_frames.map(|frames| jumpcut_core::StartTimecode {
+            label: String::new(),
+            frames,
+            frame_rate: rate,
+            drop_frame: drop,
+        });
+        let context = context(&analysis, rate, drop).with_source_timecode(timecode);
+
+        let xml = export(&context, ExportFormat::Fcpxml).unwrap();
+        let document = parse_xml(&xml);
+        for (name, value) in attribute_times(&document, &["asset", "asset-clip", "clip", "sequence"]) {
+            proptest::prop_assert!(
+                is_whole_frames(fcpxml_time(&value), (rate_num, rate_den)),
+                "{} = {} is not on the {}/{} frame grid\n{}", name, value, rate_num, rate_den, xml
+            );
+        }
+
+        // xmeml timing values are integers, and each clip spans as many
+        // record frames as source frames.
+        let premiere = export(&context, ExportFormat::Premiere).unwrap();
+        let document = parse_xml(&premiere);
+        for item in document.descendants().filter(|node| node.has_tag_name("clipitem")) {
+            let value = |name: &str| -> i128 {
+                child(item, name).map(text).unwrap().parse().unwrap_or_else(|_| panic!("<{name}> is not an integer"))
+            };
+            proptest::prop_assert_eq!(value("end") - value("start"), value("out") - value("in"));
+            proptest::prop_assert_eq!(value("duration"), value("end") - value("start"));
+        }
+
+        // EDL record durations equal source durations in whole frames.
+        let edl = export(&context, ExportFormat::Edl).unwrap();
+        let nominal = i128::from(rate.nominal_fps());
+        let dropped = rate.drop_frames_per_minute().filter(|_| drop).map(i128::from);
+        for line in edl.lines().filter(|line| line.as_bytes().first().is_some_and(u8::is_ascii_digit)) {
+            let labels: Vec<i128> = line
+                .split_whitespace()
+                .rev()
+                .take(4)
+                .map(|label| label_frames(label, nominal, dropped))
+                .collect();
+            // Reversed: record out, record in, source out, source in.
+            proptest::prop_assert_eq!(labels[0] - labels[1], labels[2] - labels[3], "{}", line);
+        }
+    }
+}
