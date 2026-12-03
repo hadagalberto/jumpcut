@@ -8,6 +8,11 @@ edition = "2024"
 license = "MIT"
 authors = ["Hadagalberto Junior"]
 repository = "https://github.com/hadagalberto/jumpcut"
+documentation = "https://github.com/hadagalberto/jumpcut#readme"
+readme = "README.md"
+rust-version = "1.85"
+keywords = ["video", "silence", "ffmpeg", "fcpxml", "podcast"]
+categories = ["multimedia::video", "command-line-utilities"]
 
 [workspace.dependencies]
 anyhow = "1"
@@ -20,3 +25,8 @@ proptest = "1"
 tempfile = "3"
 insta = "1"
 criterion = "0.5"
+
+# Pedantic clippy for every target (library, binary, tests, benches); CI runs
+# clippy with -D warnings, so new pedantic findings fail the build.
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }

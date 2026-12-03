@@ -143,3 +143,21 @@ jobs:
 
       - name: Read every export with the OTIO adapters
         run: bash ci/nle_oracle.sh target/release/jumpcut
+
+  # rust-version = "1.85" (edition 2024). Only the library and binary are
+  # checked: dev-dependencies such as proptest need a newer toolchain.
+  msrv:
+    name: msrv (1.85)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.85
+        uses: dtolnay/rust-toolchain@1.85
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check the workspace on the minimum supported Rust
+        run: cargo check --workspace --locked

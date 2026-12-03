@@ -6,6 +6,11 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+documentation.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 serde.workspace = true
@@ -23,3 +28,6 @@ roxmltree = "0.20"
 [[bench]]
 name = "analysis"
 harness = false
+
+[lints]
+workspace = true
