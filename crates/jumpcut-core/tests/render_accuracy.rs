@@ -114,3 +114,79 @@ fn seeked_segments_keep_exact_frame_count() {
         "duration {duration} vs video {video_seconds}"
     );
 }
+
+/// Improvement item 7: the CLI's progress line is fed by this callback, so it
+/// must report every segment and end at 100 % for both strategies.
+#[test]
+fn progress_reports_every_segment_and_completes() {
+    use std::sync::Mutex;
+
+    if !common::tools_available("progress_reports_every_segment_and_completes") {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let input = directory.path().join("short.mp4");
+    // 8 s with the tone on for 1.3 s of every 2 s: four kept spans.
+    common::ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=160x90:rate=25:duration=8",
+        "-f",
+        "lavfi",
+        "-i",
+        "aevalsrc='0.5*sin(2*PI*300*t)*lt(mod(t,2),1.3)':s=48000:d=8",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-shortest",
+        input.to_str().unwrap(),
+    ]);
+    let analysis = analyze_file(
+        &input,
+        StreamSelection::Single(0),
+        DecodeOptions::default(),
+        AnalysisConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(analysis.plan.kept_segments().len(), 4);
+
+    for (max_filter_segments, strategy, total) in [
+        (0, RenderStrategy::ConcatDemuxer, 4),
+        (12, RenderStrategy::FilterScript, 1),
+    ] {
+        let output = directory.path().join(format!("cut-{total}.mp4"));
+        let seen: Mutex<Vec<jumpcut_core::RenderProgress>> = Mutex::new(Vec::new());
+        let record = |progress| seen.lock().unwrap().push(progress);
+        let options = RenderOptions {
+            max_filter_segments,
+            ..RenderOptions::default()
+        };
+        let outcome =
+            jumpcut_core::render_with_progress(&input, &output, &analysis, &options, Some(&record))
+                .unwrap();
+        assert_eq!(outcome.strategy, strategy);
+        let seen = seen.into_inner().unwrap();
+        assert!(!seen.is_empty(), "{strategy}: no progress reported");
+        assert!(
+            seen.iter().all(|progress| progress.segments_total == total
+                && (0.0..=1.0).contains(&progress.fraction)),
+            "{strategy}: {seen:?}"
+        );
+        let last = seen
+            .iter()
+            .max_by_key(|progress| progress.segments_done)
+            .unwrap();
+        assert_eq!(last.segments_done, total, "{strategy}: {seen:?}");
+        assert!(
+            seen.iter()
+                .any(|progress| (progress.fraction - 1.0).abs() < 1e-9),
+            "{strategy} never reached 100 %: {seen:?}"
+        );
+    }
+}
