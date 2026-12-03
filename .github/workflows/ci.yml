@@ -89,3 +89,57 @@ jobs:
 
       - name: Test (release)
         run: cargo test --workspace --release
+
+  # Independent oracle: the official OpenTimelineIO adapters read the OTIO,
+  # xmeml and FCPXML exports, and ci/oracle_nle.py compares every clip with
+  # the JSON export. ci/check_dtd.sh verifies the vendored FCPXML DTD.
+  nle-oracle:
+    name: nle-oracle
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cache static ffmpeg (Linux)
+        id: ffmpeg-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/ffmpeg-static
+          key: ffmpeg-static-${{ env.FFMPEG_LINUX_SHA256 }}
+
+      - name: Download static ffmpeg
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o /tmp/ffmpeg.tar.xz "$FFMPEG_LINUX_URL"
+          echo "$FFMPEG_LINUX_SHA256  /tmp/ffmpeg.tar.xz" | sha256sum --check
+          mkdir -p ~/ffmpeg-static
+          tar -xJf /tmp/ffmpeg.tar.xz -C ~/ffmpeg-static --strip-components=2 --wildcards '*/bin/ffmpeg' '*/bin/ffprobe'
+
+      - name: Put ffmpeg on PATH
+        shell: bash
+        run: echo "$HOME/ffmpeg-static" >> "$GITHUB_PATH"
+
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install OpenTimelineIO and adapters
+        run: python -m pip install opentimelineio==0.18.1 otio-fcp-adapter==1.0.0 otio-fcpx-xml-adapter==1.0.0
+
+      - name: Check the FCPXML DTD fixture against upstream
+        run: bash ci/check_dtd.sh
+
+      - name: Build jumpcut
+        run: cargo build --release -p jumpcut
+
+      - name: Read every export with the OTIO adapters
+        run: bash ci/nle_oracle.sh target/release/jumpcut
