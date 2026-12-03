@@ -1,5 +1,6 @@
 //! Reading media metadata from `ffprobe` as JSON.
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -9,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::rational::{FrameRate, Rational};
+use crate::timecode::Timecode;
 use crate::tool;
 
 /// Errors produced while probing a media file.
@@ -91,6 +93,17 @@ pub struct AudioStream {
     pub duration: Option<Rational>,
 }
 
+/// One embedded chapter.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ChapterInfo {
+    /// Chapter start in the source timeline (exact seconds).
+    pub start: Rational,
+    /// Chapter end in the source timeline (exact seconds).
+    pub end: Rational,
+    /// Chapter title, when the container stores one.
+    pub title: Option<String>,
+}
+
 /// Summary of a media file, using exact rational durations and frame rates.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct MediaInfo {
@@ -104,6 +117,15 @@ pub struct MediaInfo {
     pub video: Option<VideoStream>,
     /// All audio streams, in ffprobe order.
     pub audio: Vec<AudioStream>,
+    /// Number of subtitle streams (which rendering cannot currently preserve).
+    pub subtitle_count: usize,
+    /// Source start timecode as a frame offset, when the media declares one.
+    ///
+    /// Camera and broadcast files often start at `01:00:00:00` rather than
+    /// zero; exporters add this offset so source timecodes are conformable.
+    pub start_timecode: Option<u64>,
+    /// Embedded chapters, in container order.
+    pub chapters: Vec<ChapterInfo>,
 }
 
 impl MediaInfo {
@@ -133,12 +155,22 @@ struct RawProbe {
     format: RawFormat,
     #[serde(default)]
     streams: Vec<RawStream>,
+    #[serde(default)]
+    chapters: Vec<RawChapter>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct RawFormat {
     duration: Option<String>,
     format_name: Option<String>,
+    #[serde(default)]
+    tags: RawTags,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawTags {
+    timecode: Option<String>,
+    title: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -158,6 +190,22 @@ struct RawStream {
     color_primaries: Option<String>,
     color_transfer: Option<String>,
     field_order: Option<String>,
+    #[serde(default)]
+    tags: RawTags,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawChapter {
+    start_time: Option<String>,
+    end_time: Option<String>,
+    #[serde(default)]
+    tags: RawTags,
+}
+
+fn non_empty(text: Option<&String>) -> Option<String> {
+    text.map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
 }
 
 fn parse_duration(raw: Option<&String>) -> Option<Rational> {
@@ -172,9 +220,19 @@ fn parse_rate(stream: &RawStream) -> Option<FrameRate> {
 }
 
 fn convert(tool_output: RawProbe, path: &Path) -> MediaInfo {
+    let RawProbe {
+        format,
+        streams,
+        chapters,
+    } = tool_output;
     let mut video = None;
     let mut audio = Vec::new();
-    for stream in tool_output.streams {
+    let mut subtitle_count = 0_usize;
+    let mut stream_timecode: Option<String> = None;
+    for stream in streams {
+        if stream_timecode.is_none() {
+            stream_timecode = non_empty(stream.tags.timecode.as_ref());
+        }
         match stream.codec_type.as_deref() {
             Some("video") if video.is_none() => {
                 video = Some(VideoStream {
@@ -210,15 +268,42 @@ fn convert(tool_output: RawProbe, path: &Path) -> MediaInfo {
                     duration: parse_duration(stream.duration.as_ref()),
                 });
             }
+            Some("subtitle") => subtitle_count += 1,
             _ => {}
         }
     }
+    // A container-level timecode (QuickTime `tmcd` is usually a data stream,
+    // so its tag wins below) is the fallback when no stream declares one.
+    let timecode_text = stream_timecode.or_else(|| non_empty(format.tags.timecode.as_ref()));
+    let rate = video
+        .as_ref()
+        .and_then(|video| video.frame_rate)
+        .unwrap_or(FrameRate::FPS_30);
+    let start_timecode = timecode_text.and_then(|text| {
+        let drop_frame = text.contains(';');
+        Timecode::parse(&text, rate, drop_frame)
+            .ok()
+            .map(Timecode::frames)
+    });
+    let chapters = chapters
+        .into_iter()
+        .filter_map(|chapter| {
+            Some(ChapterInfo {
+                start: parse_duration(chapter.start_time.as_ref())?,
+                end: parse_duration(chapter.end_time.as_ref())?,
+                title: non_empty(chapter.tags.title.as_ref()),
+            })
+        })
+        .collect();
     MediaInfo {
         path: path.to_path_buf(),
-        duration: parse_duration(tool_output.format.duration.as_ref()),
-        format_name: tool_output.format.format_name,
+        duration: parse_duration(format.duration.as_ref()),
+        format_name: format.format_name,
         video,
         audio,
+        subtitle_count,
+        start_timecode,
+        chapters,
     }
 }
 
@@ -249,6 +334,7 @@ fn probe_with_tool(tool: &OsStr, path: &Path) -> Result<MediaInfo, ProbeError> {
             "json",
             "-show_format",
             "-show_streams",
+            "-show_chapters",
         ])
         .arg(path)
         .output()
@@ -318,6 +404,50 @@ mod tests {
         let audio = info.primary_audio_stream().unwrap();
         assert_eq!((audio.sample_rate, audio.channels), (48_000, 2));
         assert_eq!(info.frame_rate_or_default(), FrameRate::NTSC_2997);
+    }
+
+    #[test]
+    fn parses_stream_timecode_tag() {
+        // SMPTE drop-frame at 30000/1001: one hour is 60 * 60 * 30 - 2 * 54
+        // = 107892 real frames (two labels are dropped in every minute except
+        // each tenth minute, so 54 minutes drop two frames each).
+        let raw: RawProbe = serde_json::from_str(
+            r#"{"format":{},"streams":[
+                {"index":0,"codec_type":"video","codec_name":"h264",
+                 "width":1920,"height":1080,
+                 "avg_frame_rate":"30000/1001","r_frame_rate":"30000/1001",
+                 "tags":{"timecode":"01:00:00;00"}},
+                {"index":1,"codec_type":"audio","codec_name":"aac"}
+            ]}"#,
+        )
+        .unwrap();
+        let info = convert(raw, Path::new("camera.mov"));
+        assert_eq!(info.start_timecode, Some(107_892));
+        assert_eq!(
+            info.start_timecode
+                .map(|frames| Rational::from_frames(i128::from(frames), FrameRate::NTSC_2997))
+                .unwrap(),
+            Rational::new(107_892 * 1_001, 30_000).unwrap()
+        );
+    }
+
+    #[test]
+    fn parses_format_timecode_and_chapters() {
+        let raw: RawProbe = serde_json::from_str(
+            r#"{"format":{"duration":"10","tags":{"timecode":"00:00:05:00"}},
+                "streams":[{"index":0,"codec_type":"video","codec_name":"h264",
+                  "avg_frame_rate":"30","r_frame_rate":"30"}],
+                "chapters":[
+                  {"start_time":"0.000000","end_time":"3.000000","tags":{"title":"Intro"}},
+                  {"start_time":"3.000000","end_time":"10.000000","tags":{"title":"Main"}}
+                ]}"#,
+        )
+        .unwrap();
+        let info = convert(raw, Path::new("clip.mp4"));
+        assert_eq!(info.start_timecode, Some(150));
+        assert_eq!(info.chapters.len(), 2);
+        assert_eq!(info.chapters[1].title.as_deref(), Some("Main"));
+        assert_eq!(info.chapters[1].start, Rational::new(3, 1).unwrap());
     }
 
     #[test]

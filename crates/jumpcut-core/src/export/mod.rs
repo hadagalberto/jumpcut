@@ -160,6 +160,11 @@ pub struct ExportContext<'a> {
     pub video: VideoInfo,
     /// Whether the source actually has a video stream (audio-only files do not).
     pub has_video: bool,
+    /// Source start timecode as a frame offset at [`Self::frame_rate`].
+    ///
+    /// Camera and broadcast media commonly start at `01:00:00:00`; exporters
+    /// add this offset to source positions so NLEs can conform the media.
+    pub source_timecode_frames: u64,
 }
 
 impl<'a> ExportContext<'a> {
