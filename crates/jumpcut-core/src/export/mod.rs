@@ -180,6 +180,7 @@ impl<'a> ExportContext<'a> {
             drop_frame: frame_rate.drop_frames_per_minute().is_some(),
             video: VideoInfo::DEFAULT,
             has_video: true,
+            source_timecode_frames: 0,
         }
     }
 
@@ -198,6 +199,7 @@ impl<'a> ExportContext<'a> {
             drop_frame,
             video: VideoInfo::DEFAULT,
             has_video: true,
+            source_timecode_frames: 0,
         }
     }
 
