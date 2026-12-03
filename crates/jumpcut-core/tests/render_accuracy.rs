@@ -107,6 +107,7 @@ fn seeked_segments_keep_exact_frame_count() {
 
     // Audio must not drift against video: the container duration stays
     // within one frame of the video length.
+    #[allow(clippy::cast_precision_loss, reason = "a few thousand frames")]
     let video_seconds = expected as f64 * 1001.0 / 30000.0;
     let duration = common::duration(&output);
     assert!(

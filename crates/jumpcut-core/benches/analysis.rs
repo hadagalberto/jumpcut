@@ -67,7 +67,7 @@ fn bench_streaming_frames(c: &mut criterion::Criterion) {
                 frames_from_chunks(black_box(stream(&pool, MINUTE_TICKS)), SAMPLE_RATE, &config)
                     .unwrap();
             black_box(frames.len())
-        })
+        });
     });
     minute.finish();
 
@@ -89,7 +89,7 @@ fn bench_streaming_frames(c: &mut criterion::Criterion) {
             )
             .unwrap();
             black_box(frames.len())
-        })
+        });
     });
     hours.finish();
 }
@@ -104,7 +104,7 @@ fn bench_full_pipeline(c: &mut criterion::Criterion) {
         b.iter(|| {
             let analysis = analyze_samples(black_box(&samples), SAMPLE_RATE, &config).unwrap();
             black_box(analysis.plan.edit_count())
-        })
+        });
     });
     group.finish();
 }
@@ -124,7 +124,7 @@ fn bench_exact_snapping(c: &mut criterion::Criterion) {
                 checksum = checksum.wrapping_add(snapped.num());
             }
             black_box(checksum)
-        })
+        });
     });
     group.finish();
 }
@@ -146,7 +146,7 @@ fn bench_timecode(c: &mut criterion::Criterion) {
                         .frames()
                 })
                 .sum::<u64>()
-        })
+        });
     });
     group.finish();
 }

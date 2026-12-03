@@ -77,7 +77,7 @@ fn fixture() -> Analysis {
     analyze_frames(&frames, &config, Rational::new(7, 1).unwrap(), 48_000).unwrap()
 }
 
-fn context<'a>(analysis: &'a Analysis, rate: FrameRate, drop: bool) -> ExportContext<'a> {
+fn context(analysis: &Analysis, rate: FrameRate, drop: bool) -> ExportContext<'_> {
     ExportContext::with_timecode(
         std::path::Path::new("/media/input.mp4"),
         analysis,
@@ -86,12 +86,12 @@ fn context<'a>(analysis: &'a Analysis, rate: FrameRate, drop: bool) -> ExportCon
     )
 }
 
-fn video_context<'a>(
-    analysis: &'a Analysis,
+fn video_context(
+    analysis: &Analysis,
     width: u32,
     height: u32,
     rate: FrameRate,
-) -> ExportContext<'a> {
+) -> ExportContext<'_> {
     context(analysis, rate, rate.drop_frames_per_minute().is_some()).with_video(VideoInfo {
         width,
         height,
@@ -162,7 +162,6 @@ fn declaration_end(text: &str, start: usize) -> usize {
     for (offset, character) in text[start..].char_indices() {
         match quote {
             Some(q) if character == q => quote = None,
-            Some(_) => {}
             None if character == '\'' || character == '"' => quote = Some(character),
             None if character == '>' => return start + offset,
             _ => {}
@@ -561,6 +560,10 @@ fn positions(model: &Model, children: &[Node<'_, '_>], start: usize) -> Vec<usiz
     }
 }
 
+#[allow(
+    clippy::items_after_statements,
+    reason = "the recursive visitor sits next to its only caller"
+)]
 fn validate_fcpxml(xml: &str) -> Vec<String> {
     let dtd = load_fcpxml_dtd();
     let document = parse_xml(xml);
@@ -676,6 +679,10 @@ fn text<'a>(node: Node<'a, 'a>) -> &'a str {
     node.text().unwrap_or("").trim()
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "one linear list of xmeml checks reads better than fragments"
+)]
 fn check_premiere(xml: &str) -> Vec<String> {
     let document = parse_xml(xml);
     let root = document.root_element();
@@ -704,7 +711,7 @@ fn check_premiere(xml: &str) -> Vec<String> {
     }
     // The fixture keeps 0..2, 3..5 and 6..7 s -> 5 s of output = 150 frames;
     // the source media itself is 7 s = 210 frames (checked on <file> below).
-    let duration = child(sequence, "duration").map(text).unwrap_or("");
+    let duration = child(sequence, "duration").map_or("", text);
     if duration != "150" {
         errors.push(format!(
             "sequence duration must be 150 frames (5 s x 30 fps), found {duration}"
@@ -801,14 +808,9 @@ fn check_premiere(xml: &str) -> Vec<String> {
         .copied()
         .filter(|file| child(*file, "pathurl").is_some())
         .collect();
-    if definitions.len() != 1 {
-        errors.push(format!(
-            "expected exactly one full <file> definition, found {}",
-            definitions.len()
-        ));
-    } else {
+    if definitions.len() == 1 {
         let definition = definitions[0];
-        let full_duration = child(definition, "duration").map(text).unwrap_or("");
+        let full_duration = child(definition, "duration").map_or("", text);
         if full_duration != "210" {
             errors.push(format!(
                 "<file><duration> must be the full media length (210 frames), found {full_duration}"
@@ -832,6 +834,11 @@ fn check_premiere(xml: &str) -> Vec<String> {
         } else {
             errors.push("<file> definition is missing <media>".to_owned());
         }
+    } else {
+        errors.push(format!(
+            "expected exactly one full <file> definition, found {}",
+            definitions.len()
+        ));
     }
     for file in &files {
         if child(*file, "pathurl").is_none() && !child_names(*file).is_empty() {
@@ -906,6 +913,10 @@ fn otio_fields(schema: &str) -> Option<Vec<OtioField>> {
     Some(fields)
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "one linear list of OTIO schema checks reads better than fragments"
+)]
 fn validate_otio(value: &Value, path: &str, errors: &mut Vec<String>) {
     let Some(object) = value.as_object() else {
         errors.push(format!("{path} is not a JSON object"));
@@ -1266,7 +1277,7 @@ fn premiere_uses_ntsc_rate_structure_and_one_media_file() {
         .filter(|node| node.tag_name().name() == "ntsc")
         .map(text)
         .collect();
-    assert!(!ntsc.is_empty());
+    assert_ne!(ntsc.len(), 0, "no <ntsc> elements");
     assert!(ntsc.iter().all(|value| *value == "TRUE"));
     // One source timecode for the single media definition, describing frame 0.
     let timecodes: Vec<Node<'_, '_>> = document
@@ -1325,7 +1336,7 @@ fn label_frames(label: &str, nominal: i128, drop: Option<i128>) -> i128 {
 
 fn attribute_times<'a>(document: &'a Document<'a>, elements: &[&str]) -> Vec<(String, String)> {
     let mut times = Vec::new();
-    for node in document.descendants().filter(|node| node.is_element()) {
+    for node in document.descendants().filter(roxmltree::Node::is_element) {
         if !elements.contains(&node.tag_name().name()) {
             continue;
         }
@@ -1403,7 +1414,7 @@ fn source_timecode_offsets_every_exporter() {
         .unwrap();
     assert_eq!(child(timecode, "string").map(text), Some("01:00:00;00"));
     assert_eq!(child(timecode, "frame").map(text), Some("107892"));
-    assert!(check_premiere(&premiere).is_empty());
+    assert_eq!(check_premiere(&premiere), Vec::<String>::new());
 
     // OTIO: media time (available range and source ranges) starts there too.
     let otio: Value = serde_json::from_str(&export(&context, ExportFormat::Otio).unwrap()).unwrap();
