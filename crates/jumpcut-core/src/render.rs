@@ -6,30 +6,48 @@
 //!   `trim`/`atrim` and `concat`. It is frame accurate, supports `atempo`
 //!   retimes and avoids temporary files, but grows with the segment count.
 //! * [`RenderStrategy::ConcatDemuxer`] joins trimmed segments through an ffmpeg
-//!   concat list. Re-encode mode first renders each span accurately into a
-//!   temporary file; stream-copy mode references the original media with
-//!   `inpoint`/`outpoint` pairs (and warns that cuts may snap to keyframes).
+//!   concat list. Re-encode mode first renders each span into a temporary
+//!   file, seeking with `-ss` *before* `-i` so each encode decodes only its own
+//!   span, and runs up to [`MAX_PARALLEL_SEGMENTS`] encodes at once; the
+//!   finished spans are then joined with a stream copy. Stream-copy mode
+//!   references the original media with `inpoint`/`outpoint` pairs (and warns
+//!   that cuts may snap to keyframes).
 //!
 //! Small plans use the filter script; large plans use the concat demuxer. Any
 //! silent-speed retime forces the filter script because atempo needs filters.
+//!
+//! Every audio stream of the source is rendered (a multi-microphone podcast
+//! keeps all of its tracks), with language/title tags re-applied because
+//! ffmpeg filters drop them. Containers that hold a single audio stream (WAV,
+//! MP3, FLAC, ADTS AAC) receive a mix of all streams instead. Chapters are
+//! remapped onto the edited timeline; subtitle streams are dropped with a
+//! warning.
 
 use std::ffi::OsStr;
 use std::fmt::Write;
-use std::io::{self, Write as IoWrite};
+use std::io::{self, BufRead, BufReader, Write as IoWrite};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use tempfile::NamedTempFile;
 use thiserror::Error;
 
-use crate::analysis::{Analysis, Edit};
+use crate::analysis::{Analysis, Edit, SegmentPlan};
 use crate::export::{concat_path, concat_seconds};
-use crate::ffprobe::{ProbeError, probe_file};
+use crate::ffprobe::{ChapterInfo, ProbeError, probe_file};
 use crate::rational::Rational;
 use crate::tool;
 
 /// Default segment count up to which a single filter graph is used.
 pub const DEFAULT_MAX_FILTER_SEGMENTS: usize = 12;
+
+/// Upper bound on concurrent per-segment encodes in the concat strategy.
+///
+/// Each encode is a full ffmpeg process with its own decoder and encoder
+/// buffers, so the bound keeps memory use predictable on large machines.
+pub const MAX_PARALLEL_SEGMENTS: usize = 4;
 
 /// The ffmpeg rendering approach chosen for a plan.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -93,8 +111,24 @@ pub enum RenderError {
     InvalidOptions(String),
 }
 
+/// Language and title tags re-applied to one rendered audio stream.
+///
+/// ffmpeg does not carry stream tags through `filter_complex`, so they are
+/// read with ffprobe and written back explicitly.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AudioTrackTags {
+    /// ISO 639 language code.
+    pub language: Option<String>,
+    /// Stream title (for example a speaker name).
+    pub title: Option<String>,
+}
+
 /// Controls codec selection and strategy choice.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent switches mirroring ffmpeg's stream layout"
+)]
 pub struct RenderOptions {
     /// Stream-copy the input codecs (imprecise because cuts snap to keyframes).
     pub copy: bool,
@@ -110,6 +144,16 @@ pub struct RenderOptions {
     pub has_video: bool,
     /// Whether the source has an audio stream; probed automatically by [`render`].
     pub has_audio: bool,
+    /// Number of source audio streams; every one is rendered. Probed by [`render`].
+    pub audio_stream_count: usize,
+    /// Tags per source audio stream, re-applied to the output. Probed by [`render`].
+    pub audio_tags: Vec<AudioTrackTags>,
+    /// Mix every audio stream into one, for containers that hold only one.
+    /// Decided by [`render`] from the output extension.
+    pub mix_audio: bool,
+    /// Concurrent per-segment encodes for the concat strategy; `0` picks
+    /// half the available cores, capped at [`MAX_PARALLEL_SEGMENTS`].
+    pub parallel_segments: usize,
     /// Source frame rate, used to pick a retimed video rate for speed-ups.
     pub frame_rate: Option<crate::rational::FrameRate>,
 }
@@ -124,6 +168,10 @@ impl Default for RenderOptions {
             max_filter_segments: DEFAULT_MAX_FILTER_SEGMENTS,
             has_video: true,
             has_audio: true,
+            audio_stream_count: 1,
+            audio_tags: Vec::new(),
+            mix_audio: false,
+            parallel_segments: 0,
             frame_rate: None,
         }
     }
@@ -160,6 +208,39 @@ impl RenderOptions {
             ));
         }
         Ok(())
+    }
+
+    /// Number of source audio streams fed into the render.
+    const fn audio_inputs(&self) -> usize {
+        if !self.has_audio {
+            0
+        } else if self.audio_stream_count == 0 {
+            1
+        } else {
+            self.audio_stream_count
+        }
+    }
+
+    /// Number of audio streams in the rendered file.
+    const fn audio_outputs(&self) -> usize {
+        if self.mixes() { 1 } else { self.audio_inputs() }
+    }
+
+    /// Whether several audio streams are mixed into one.
+    const fn mixes(&self) -> bool {
+        self.mix_audio && self.audio_inputs() > 1
+    }
+
+    fn workers(&self, segments: usize) -> usize {
+        let automatic = std::thread::available_parallelism()
+            .map_or(1, |cores| cores.get() / 2)
+            .clamp(1, MAX_PARALLEL_SEGMENTS);
+        let requested = if self.parallel_segments == 0 {
+            automatic
+        } else {
+            self.parallel_segments
+        };
+        requested.clamp(1, segments.max(1))
     }
 }
 
@@ -246,22 +327,61 @@ pub const fn choose_strategy(
 }
 
 /// The result of a successful render.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RenderOutcome {
     /// Strategy that was used.
     pub strategy: RenderStrategy,
     /// Non-fatal warnings that should be shown to the user.
-    pub warnings: Vec<&'static str>,
+    pub warnings: Vec<String>,
+}
+
+/// Progress reported while rendering.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RenderProgress {
+    /// Segments fully encoded so far (concat strategy), or 0/1 for one graph.
+    pub segments_done: usize,
+    /// Number of separately encoded segments (1 for a single ffmpeg run).
+    pub segments_total: usize,
+    /// Share of the output encoded so far, from 0.0 to 1.0.
+    pub fraction: f64,
+}
+
+/// Label of one per-segment audio chain in the filter graph.
+fn audio_label(segment: usize, stream: usize, inputs: usize) -> String {
+    if inputs == 1 {
+        format!("[a{segment}]")
+    } else {
+        format!("[a{segment}_{stream}]")
+    }
+}
+
+/// Labels of the rendered audio outputs, in stream order.
+fn audio_output_labels(options: &RenderOptions) -> Vec<String> {
+    let inputs = options.audio_inputs();
+    if inputs == 0 {
+        Vec::new()
+    } else if inputs == 1 || options.mixes() {
+        vec!["[outa]".to_owned()]
+    } else {
+        (0..inputs)
+            .map(|stream| format!("[outa{stream}]"))
+            .collect()
+    }
 }
 
 /// Builds the `filter_complex` graph for `plan`.
+///
+/// A single audio stream uses the `[a{i}]`/`[outa]` labels; several streams
+/// use `[a{i}_{k}]` per segment and `[outa{k}]` per output stream (or one
+/// `amix` into `[outa]` when [`RenderOptions::mix_audio`] is set).
 ///
 /// # Panics
 ///
 /// Panics if the plan has no segments; [`RenderPlan`] guarantees at least one.
 #[must_use]
 pub fn filter_script(plan: &RenderPlan, options: &RenderOptions) -> String {
-    let mut chains = Vec::with_capacity(plan.segments.len() * 2);
+    let inputs = options.audio_inputs();
+    let mut chains = Vec::with_capacity(plan.segments.len() * (1 + inputs));
     for (index, segment) in plan.segments.iter().enumerate() {
         let start = segment.start.to_f64();
         let end = segment.end.to_f64();
@@ -272,50 +392,59 @@ pub fn filter_script(plan: &RenderPlan, options: &RenderOptions) -> String {
             };
             let mut chain = format!("[0:v]trim=start={start:.6}:end={end:.6},{pts}");
             if let (Some(speed), Some(rate)) = (segment.speed, options.frame_rate) {
-                #[allow(
-                    clippy::cast_precision_loss,
-                    reason = "frame rates are small rational numbers"
-                )]
                 let target = (rate.as_rational().to_f64() * speed).clamp(1.0, 1000.0);
                 let _ = write!(chain, ",fps={target:.6}");
             }
             let _ = write!(chain, "[v{index}]");
             chains.push(chain);
         }
-        if options.has_audio {
+        for stream in 0..inputs {
+            let source = if inputs == 1 {
+                "[0:a]".to_owned()
+            } else {
+                format!("[0:a:{stream}]")
+            };
             let mut chain =
-                format!("[0:a]atrim=start={start:.6}:end={end:.6},asetpts=PTS-STARTPTS");
+                format!("{source}atrim=start={start:.6}:end={end:.6},asetpts=PTS-STARTPTS");
             if let Some(speed) = segment.speed {
                 for factor in crate::analysis::atempo_chain(speed) {
                     let _ = write!(chain, ",atempo={factor:.6}");
                 }
             }
-            let _ = write!(chain, "[a{index}]");
+            chain.push_str(&audio_label(index, stream, inputs));
             chains.push(chain);
         }
     }
-    let labels: Vec<String> = (0..plan.segments.len())
-        .flat_map(|index| {
-            let video = options.has_video.then(|| format!("[v{index}]"));
-            let audio = options.has_audio.then(|| format!("[a{index}]"));
-            [video, audio].into_iter().flatten()
-        })
-        .collect();
+    let mut labels = String::new();
+    for index in 0..plan.segments.len() {
+        if options.has_video {
+            let _ = write!(labels, "[v{index}]");
+        }
+        for stream in 0..inputs {
+            labels.push_str(&audio_label(index, stream, inputs));
+        }
+    }
     let count = plan.segments.len();
-    let outputs = if options.has_video && options.has_audio {
-        "[outv][outa]"
-    } else if options.has_video {
-        "[outv]"
-    } else {
-        "[outa]"
+    let concat_audio: String = match inputs {
+        0 => String::new(),
+        1 => "[outa]".to_owned(),
+        _ => stream_labels("outa", inputs),
     };
-    format!(
-        "{};{}concat=n={count}:v={}:a={}{outputs}",
+    let video_output = if options.has_video { "[outv]" } else { "" };
+    let mut script = format!(
+        "{};{labels}concat=n={count}:v={}:a={inputs}{video_output}{concat_audio}",
         chains.join(";"),
-        labels.join(""),
         u8::from(options.has_video),
-        u8::from(options.has_audio)
-    )
+    );
+    if options.mixes() {
+        // normalize=0 keeps each speaker at its recorded level instead of
+        // dividing every input by the stream count.
+        let _ = write!(
+            script,
+            ";{concat_audio}amix=inputs={inputs}:normalize=0[outa]"
+        );
+    }
+    script
 }
 
 /// Builds a concat-demuxer list for `plan`.
@@ -334,7 +463,33 @@ pub fn concat_list(plan: &RenderPlan, input: &Path) -> String {
     out
 }
 
+fn base_args() -> Vec<String> {
+    vec![
+        "-hide_banner".to_owned(),
+        "-loglevel".to_owned(),
+        "error".to_owned(),
+        "-nostdin".to_owned(),
+        "-y".to_owned(),
+    ]
+}
+
+/// Concatenates `[prefix{k}]` labels for `k` in `0..count`.
+fn stream_labels(prefix: &str, count: usize) -> String {
+    let mut labels = String::new();
+    for stream in 0..count {
+        let _ = write!(labels, "[{prefix}{stream}]");
+    }
+    labels
+}
+
+fn push(args: &mut Vec<String>, values: &[&str]) {
+    args.extend(values.iter().map(|value| (*value).to_owned()));
+}
+
 /// Builds the complete ffmpeg argument vector.
+///
+/// Chapters are never copied from the input (their times would be stale after
+/// cutting); use [`ffmpeg_args_with_chapters`] to attach remapped ones.
 #[must_use]
 pub fn ffmpeg_args(
     plan: &RenderPlan,
@@ -343,82 +498,67 @@ pub fn ffmpeg_args(
     options: &RenderOptions,
     list_path: Option<&Path>,
 ) -> Vec<String> {
-    let mut args = vec![
-        "-hide_banner".to_owned(),
-        "-loglevel".to_owned(),
-        "error".to_owned(),
-        "-nostdin".to_owned(),
-        "-y".to_owned(),
-    ];
+    ffmpeg_args_with_chapters(plan, input, output, options, list_path, None)
+}
+
+/// Builds the ffmpeg argument vector, attaching chapters from an
+/// `;FFMETADATA1` file when `chapters` is given.
+#[must_use]
+pub fn ffmpeg_args_with_chapters(
+    plan: &RenderPlan,
+    input: &Path,
+    output: &Path,
+    options: &RenderOptions,
+    list_path: Option<&Path>,
+    chapters: Option<&Path>,
+) -> Vec<String> {
+    let mut args = base_args();
     match plan.strategy {
         RenderStrategy::FilterScript => {
             args.push("-i".to_owned());
             args.push(input.to_string_lossy().into_owned());
+            push_chapter_input(&mut args, chapters);
             args.push("-filter_complex".to_owned());
             args.push(filter_script(plan, options));
             if options.has_video {
-                args.push("-map".to_owned());
-                args.push("[outv]".to_owned());
+                push(&mut args, &["-map", "[outv]"]);
             }
-            if options.has_audio {
+            for label in audio_output_labels(options) {
                 args.push("-map".to_owned());
-                args.push("[outa]".to_owned());
+                args.push(label);
             }
             if plan.segments.iter().any(|segment| segment.speed.is_some()) {
                 // Retimed video no longer lands on the source frame grid; a
                 // coarse muxer timebase would round the new timestamps to the
                 // original frame interval and stretch the segment.
                 if is_mp4_container(output) {
-                    args.push("-video_track_timescale".to_owned());
-                    args.push("1000000".to_owned());
+                    push(&mut args, &["-video_track_timescale", "1000000"]);
                 }
-                args.push("-fps_mode".to_owned());
-                args.push("passthrough".to_owned());
+                push(&mut args, &["-fps_mode", "passthrough"]);
             }
         }
         RenderStrategy::ConcatDemuxer => {
-            args.push("-f".to_owned());
-            args.push("concat".to_owned());
-            args.push("-safe".to_owned());
-            args.push("0".to_owned());
-            args.push("-i".to_owned());
+            push(&mut args, &["-f", "concat", "-safe", "0", "-i"]);
             args.push(list_path.unwrap_or(input).to_string_lossy().into_owned());
-        }
-    }
-
-    if options.copy {
-        args.push("-c:v".to_owned());
-        args.push("copy".to_owned());
-        if options.has_audio {
-            args.push("-c:a".to_owned());
-            args.push("copy".to_owned());
-        }
-        args.push("-avoid_negative_ts".to_owned());
-        args.push("make_zero".to_owned());
-    } else {
-        if options.has_video {
-            let encoder = options.encoder.as_deref().unwrap_or("libx264");
-            args.push("-c:v".to_owned());
-            args.push(encoder.to_owned());
-            if options.encoder.is_none() {
-                args.push("-crf".to_owned());
-                args.push(options.crf.to_string());
-                args.push("-preset".to_owned());
-                args.push("medium".to_owned());
+            push_chapter_input(&mut args, chapters);
+            if options.has_video {
+                push(&mut args, &["-map", "0:v:0"]);
             }
-        }
-        if options.has_audio {
-            let codec = audio_codec_for_container(output);
-            args.push("-c:a".to_owned());
-            args.push(codec.to_owned());
-            // PCM ignores a bitrate request (and ffmpeg warns about it); only
-            // lossy codecs use the configured target bitrate.
-            if audio_uses_bitrate(codec) {
-                args.push("-b:a".to_owned());
-                args.push(format!("{}k", options.audio_bitrate_kbps));
+            if options.has_audio {
+                // Without an explicit map ffmpeg keeps only its "best" audio
+                // stream; a multi-track source must keep every track.
+                let audio = if options.audio_outputs() > 1 {
+                    "0:a"
+                } else {
+                    "0:a:0"
+                };
+                push(&mut args, &["-map", audio]);
             }
         }
     }
+    push_chapter_map(&mut args, chapters);
+    push_codec_args(&mut args, output, options);
+    push_audio_tags(&mut args, options);
     if !options.has_audio {
         args.push("-an".to_owned());
     }
@@ -426,51 +566,242 @@ pub fn ffmpeg_args(
         args.push("-vn".to_owned());
     }
     if is_mp4_container(output) {
-        args.push("-movflags".to_owned());
-        args.push("+faststart".to_owned());
+        push(&mut args, &["-movflags", "+faststart"]);
     }
     args.push(output.to_string_lossy().into_owned());
     args
 }
 
+/// Arguments that encode one retained span of a concat-strategy render.
+///
+/// The `-ss` input seek comes *before* `-i`, so ffmpeg jumps to the nearest
+/// keyframe and decodes only from there (with the default `-accurate_seek`,
+/// frames before the seek point are discarded, so the cut stays exact). The
+/// output `-t` is the exact span duration. Without the seek every segment
+/// decoded the file from the start, which made long renders quadratic.
+#[must_use]
+pub fn segment_args(
+    segment: &RenderSegment,
+    input: &Path,
+    output: &Path,
+    options: &RenderOptions,
+) -> Vec<String> {
+    let mut args = base_args();
+    args.push("-ss".to_owned());
+    args.push(concat_seconds(segment.start));
+    args.push("-i".to_owned());
+    args.push(input.to_string_lossy().into_owned());
+    args.push("-t".to_owned());
+    args.push(concat_seconds(segment.end - segment.start));
+    if options.has_video {
+        push(&mut args, &["-map", "0:v:0"]);
+    }
+    let inputs = options.audio_inputs();
+    if options.mixes() {
+        let sources = stream_labels("0:a:", inputs);
+        args.push("-filter_complex".to_owned());
+        args.push(format!("{sources}amix=inputs={inputs}:normalize=0[a]"));
+        push(&mut args, &["-map", "[a]"]);
+    } else if inputs == 1 {
+        push(&mut args, &["-map", "0:a:0"]);
+    } else if inputs > 1 {
+        push(&mut args, &["-map", "0:a"]);
+    }
+    push_chapter_map(&mut args, None);
+    push_codec_args(&mut args, output, options);
+    push_audio_tags(&mut args, options);
+    // No `-bf 0`: the seeked spans keep B-frames. Joining them with a stream
+    // copy was checked to keep an exact frame count and evenly spaced,
+    // monotonic timestamps (`tests/render_accuracy.rs`), so the quality and
+    // size cost of disabling B-frames is not needed.
+    args.push(output.to_string_lossy().into_owned());
+    args
+}
+
+fn push_chapter_input(args: &mut Vec<String>, chapters: Option<&Path>) {
+    if let Some(path) = chapters {
+        push(args, &["-f", "ffmetadata", "-i"]);
+        args.push(path.to_string_lossy().into_owned());
+    }
+}
+
+fn push_chapter_map(args: &mut Vec<String>, chapters: Option<&Path>) {
+    // ffmpeg copies chapters from the first input by default, with their
+    // original (now stale) times; either take the remapped file or none.
+    let source = if chapters.is_some() { "1" } else { "-1" };
+    push(args, &["-map_chapters", source]);
+}
+
+fn push_codec_args(args: &mut Vec<String>, output: &Path, options: &RenderOptions) {
+    if options.copy {
+        if options.has_video {
+            push(args, &["-c:v", "copy"]);
+        }
+        if options.has_audio {
+            push(args, &["-c:a", "copy"]);
+        }
+        push(args, &["-avoid_negative_ts", "make_zero"]);
+        return;
+    }
+    if options.has_video {
+        let encoder = options.encoder.as_deref().unwrap_or("libx264");
+        push(args, &["-c:v", encoder]);
+        if options.encoder.is_none() {
+            args.push("-crf".to_owned());
+            args.push(options.crf.to_string());
+            push(args, &["-preset", "medium"]);
+        }
+    }
+    if options.has_audio {
+        let codec = audio_codec_for_container(output);
+        push(args, &["-c:a", codec]);
+        // PCM ignores a bitrate request (and ffmpeg warns about it); only
+        // lossy codecs use the configured target bitrate.
+        if audio_uses_bitrate(codec) {
+            args.push("-b:a".to_owned());
+            args.push(format!("{}k", options.audio_bitrate_kbps));
+        }
+    }
+}
+
+fn push_audio_tags(args: &mut Vec<String>, options: &RenderOptions) {
+    if options.mixes() {
+        return;
+    }
+    for (stream, tags) in options
+        .audio_tags
+        .iter()
+        .take(options.audio_outputs())
+        .enumerate()
+    {
+        for (key, value) in [("language", &tags.language), ("title", &tags.title)] {
+            if let Some(value) = value {
+                args.push(format!("-metadata:s:a:{stream}"));
+                args.push(format!("{key}={value}"));
+            }
+        }
+    }
+}
+
 /// Audio encoder implied by the output container.
 ///
 /// A WAV file must carry PCM; AAC in a WAV is unreadable by most decoders.
-/// WebM/MKV carry Opus, MP4/MOV/M4A carry AAC, and MP3 carries MP3.
+/// WebM/MKV carry Opus, MP4/MOV/M4A carry AAC, MP3 carries MP3 and FLAC
+/// carries FLAC.
 #[must_use]
 pub fn audio_codec_for_container(path: &Path) -> &'static str {
-    match path
-        .extension()
-        .and_then(OsStr::to_str)
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
+    match extension(path).as_deref() {
         Some("wav") => "pcm_s16le",
-        Some("webm" | "mkv") => "libopus",
+        Some("webm" | "mkv" | "mka") => "libopus",
         Some("mp3") => "libmp3lame",
+        Some("flac") => "flac",
         _ => "aac",
     }
 }
 
+/// Whether the output container can hold only one audio stream.
+///
+/// WAV, MP3, FLAC and raw ADTS AAC files carry a single audio stream.
+#[must_use]
+pub fn is_single_audio_container(path: &Path) -> bool {
+    matches!(
+        extension(path).as_deref(),
+        Some("wav" | "mp3" | "flac" | "aac")
+    )
+}
+
+fn extension(path: &Path) -> Option<String> {
+    path.extension()
+        .and_then(OsStr::to_str)
+        .map(str::to_ascii_lowercase)
+}
+
 /// Whether an audio codec accepts `-b:a`.
 fn audio_uses_bitrate(codec: &str) -> bool {
-    !matches!(codec, "pcm_s16le" | "pcm_s24le" | "pcm_f32le")
+    !matches!(codec, "pcm_s16le" | "pcm_s24le" | "pcm_f32le" | "flac")
 }
 
 fn is_mp4_container(path: &Path) -> bool {
-    matches!(
-        path.extension()
-            .and_then(OsStr::to_str)
-            .map(str::to_ascii_lowercase)
-            .as_deref(),
-        Some("mp4" | "m4v" | "mov")
-    )
+    matches!(extension(path).as_deref(), Some("mp4" | "m4v" | "mov"))
+}
+
+/// Remaps source chapters onto the edited timeline.
+///
+/// A chapter that starts inside retained media moves to its exact record
+/// position. One that starts inside a cut moves to the start of the next
+/// retained span; if another chapter already starts there, or nothing is
+/// retained after it, it is dropped. Each chapter then ends where the next one
+/// starts (the last one at the output duration), so no chapter runs past the
+/// edited file.
+#[must_use]
+pub fn remap_chapters(chapters: &[ChapterInfo], plan: &SegmentPlan) -> Vec<ChapterInfo> {
+    let mut sorted: Vec<&ChapterInfo> = chapters.iter().collect();
+    sorted.sort_by_key(|chapter| chapter.start);
+    let mut mapped: Vec<(Rational, bool, Option<String>)> = Vec::new();
+    for chapter in sorted {
+        let Some(position) = plan.source_to_record(chapter.start) else {
+            continue;
+        };
+        if let Some(last) = mapped.last_mut() {
+            if last.0 == position.record {
+                // Two chapters collapsed onto one point: prefer the one that
+                // genuinely starts there over one moved out of a cut.
+                if position.exact && !last.1 {
+                    *last = (position.record, position.exact, chapter.title.clone());
+                }
+                continue;
+            }
+        }
+        mapped.push((position.record, position.exact, chapter.title.clone()));
+    }
+    let end = plan.output_duration();
+    let mut result = Vec::with_capacity(mapped.len());
+    for (index, (start, _, title)) in mapped.iter().enumerate() {
+        let chapter_end = mapped.get(index + 1).map_or(end, |next| next.0);
+        if chapter_end > *start {
+            result.push(ChapterInfo {
+                start: *start,
+                end: chapter_end,
+                title: title.clone(),
+            });
+        }
+    }
+    result
+}
+
+/// Formats chapters as an `;FFMETADATA1` document (microsecond time base).
+#[must_use]
+pub fn ffmetadata_chapters(chapters: &[ChapterInfo]) -> String {
+    let mut out = String::from(";FFMETADATA1\n");
+    let micros = |value: Rational| (value * Rational::from(1_000_000_i64)).round();
+    for chapter in chapters {
+        out.push_str("[CHAPTER]\nTIMEBASE=1/1000000\n");
+        let _ = writeln!(out, "START={}", micros(chapter.start));
+        let _ = writeln!(out, "END={}", micros(chapter.end));
+        if let Some(title) = &chapter.title {
+            let _ = writeln!(out, "title={}", ffmetadata_escape(title));
+        }
+    }
+    out
+}
+
+/// Escapes `=`, `;`, `#`, `\` and newlines as the ffmetadata format requires.
+fn ffmetadata_escape(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        if matches!(character, '=' | ';' | '#' | '\\' | '\n') {
+            escaped.push('\\');
+        }
+        escaped.push(character);
+    }
+    escaped
 }
 
 /// Renders `analysis` from `input` to `output`.
 ///
-/// Non-fatal advice (keyframe imprecision, silent-speed forcing a re-encode) is
-/// returned in [`RenderOutcome::warnings`] rather than logged here.
+/// Non-fatal advice (keyframe imprecision, silent-speed forcing a re-encode,
+/// dropped subtitles, mixed audio) is returned in [`RenderOutcome::warnings`]
+/// rather than logged here.
 ///
 /// # Errors
 ///
@@ -482,6 +813,24 @@ pub fn render(
     analysis: &Analysis,
     options: &RenderOptions,
 ) -> Result<RenderOutcome, RenderError> {
+    render_with_progress(input, output, analysis, options, None)
+}
+
+/// [`render`] with an optional progress callback.
+///
+/// The callback is invoked from worker threads as ffmpeg reports encoded
+/// output time (`-progress pipe:2`), so it must be `Sync`.
+///
+/// # Errors
+///
+/// See [`render`].
+pub fn render_with_progress(
+    input: &Path,
+    output: &Path,
+    analysis: &Analysis,
+    options: &RenderOptions,
+    progress: Option<&(dyn Fn(RenderProgress) + Sync)>,
+) -> Result<RenderOutcome, RenderError> {
     if !input.is_file() {
         return Err(RenderError::InputNotFound(input.to_path_buf()));
     }
@@ -489,10 +838,121 @@ pub fn render(
         tool: "ffmpeg".to_owned(),
     })?;
     let info = probe_file(input)?;
+    let (options, mut warnings) = probed_options(options, &info, analysis, output);
+    let plan = RenderPlan::from_analysis(analysis, &options)?;
 
-    let mut options = options.clone();
+    let chapters = remap_chapters(&info.chapters, &analysis.plan);
+    if chapters.len() < info.chapters.len() {
+        warnings.push(format!(
+            "dropped {} chapter(s) that started in removed material",
+            info.chapters.len() - chapters.len()
+        ));
+    }
+    let chapter_file = if chapters.is_empty() {
+        None
+    } else {
+        let mut file = NamedTempFile::new()?;
+        file.write_all(ffmetadata_chapters(&chapters).as_bytes())?;
+        file.flush()?;
+        Some(file)
+    };
+    let chapter_path = chapter_file.as_ref().map(NamedTempFile::path);
+    let total = analysis.output_duration().to_f64().max(f64::MIN_POSITIVE);
+
+    let mut list_file = NamedTempFile::new()?;
+    // Keeps the encoded spans alive until the join below has read them.
+    let mut _segment_dir: Option<tempfile::TempDir> = None;
+    let args = if plan.strategy == RenderStrategy::ConcatDemuxer && !options.copy {
+        // Re-encoded concat: render each span accurately (seeked, in
+        // parallel), then join the finished segments with a stream copy.
+        let directory = tempfile::tempdir()?;
+        // Keep intermediate spans in the same container as the final output so
+        // the copy join preserves the right codec (PCM for WAV, AAC for MP4).
+        let segment_extension = extension(output).unwrap_or_else(|| "mp4".to_owned());
+        let paths: Vec<PathBuf> = (0..plan.segments.len())
+            .map(|index| {
+                directory
+                    .path()
+                    .join(format!("segment-{index:05}.{segment_extension}"))
+            })
+            .collect();
+        encode_segments(&ffmpeg, &plan, input, &paths, &options, total, progress)?;
+        list_file.write_all(segment_concat_list(&paths).as_bytes())?;
+        list_file.flush()?;
+        _segment_dir = Some(directory);
+        let join_options = RenderOptions {
+            copy: true,
+            mix_audio: false,
+            audio_stream_count: options.audio_outputs(),
+            ..options.clone()
+        };
+        ffmpeg_args_with_chapters(
+            &plan,
+            input,
+            output,
+            &join_options,
+            Some(list_file.path()),
+            chapter_path,
+        )
+    } else {
+        if plan.strategy == RenderStrategy::ConcatDemuxer {
+            list_file.write_all(concat_list(&plan, input).as_bytes())?;
+            list_file.flush()?;
+        }
+        ffmpeg_args_with_chapters(
+            &plan,
+            input,
+            output,
+            &options,
+            Some(list_file.path()),
+            chapter_path,
+        )
+    };
+    let single_run = plan.strategy == RenderStrategy::FilterScript || options.copy;
+    match progress {
+        Some(report) if single_run => {
+            let on_time = |seconds: f64| {
+                report(RenderProgress {
+                    segments_done: 0,
+                    segments_total: 1,
+                    fraction: (seconds / total).clamp(0.0, 1.0),
+                });
+            };
+            run_ffmpeg(&ffmpeg, &args, Some(&on_time))?;
+            report(RenderProgress {
+                segments_done: 1,
+                segments_total: 1,
+                fraction: 1.0,
+            });
+        }
+        _ => run_ffmpeg(&ffmpeg, &args, None)?,
+    }
+    Ok(RenderOutcome {
+        strategy: plan.strategy,
+        warnings,
+    })
+}
+
+/// Fills in the probed stream layout and collects the resulting warnings.
+fn probed_options(
+    requested: &RenderOptions,
+    info: &crate::ffprobe::MediaInfo,
+    analysis: &Analysis,
+    output: &Path,
+) -> (RenderOptions, Vec<String>) {
+    let mut options = requested.clone();
     options.has_video = info.video.is_some();
     options.has_audio = !info.audio.is_empty();
+    options.audio_stream_count = info.audio.len().max(1);
+    options.audio_tags = info
+        .audio
+        .iter()
+        .map(|stream| AudioTrackTags {
+            language: stream.language.clone(),
+            title: stream.title.clone(),
+        })
+        .collect();
+    options.mix_audio = false;
     options.frame_rate = info.video.as_ref().and_then(|video| video.frame_rate);
     let mut warnings = Vec::new();
     let has_speedups = analysis
@@ -501,103 +961,181 @@ pub fn render(
         .iter()
         .any(|edit| matches!(edit, Edit::SpeedUp { .. }));
     if has_speedups && options.copy {
-        warnings
-            .push("--copy cannot apply silent-speed (atempo needs filters); re-encoding instead");
+        warnings.push(
+            "--copy cannot apply silent-speed (atempo needs filters); re-encoding instead"
+                .to_owned(),
+        );
         options.copy = false;
     }
-    let plan = RenderPlan::from_analysis(analysis, &options)?;
+    if info.audio.len() > 1 && is_single_audio_container(output) {
+        let extension = extension(output).unwrap_or_default();
+        let count = info.audio.len();
+        if options.copy {
+            options.audio_stream_count = 1;
+            warnings.push(format!(
+                "a .{extension} file holds one audio stream; --copy kept only the first of {count} (use .m4a, .mkv or .mov to keep them all)"
+            ));
+        } else {
+            options.mix_audio = true;
+            warnings.push(format!(
+                "a .{extension} file holds one audio stream; mixed {count} audio streams into one (use .m4a, .mkv or .mov to keep them separate)"
+            ));
+        }
+    }
+    if info.subtitle_count > 0 {
+        warnings.push(format!(
+            "dropped {} subtitle stream(s): cue times cannot be retimed yet",
+            info.subtitle_count
+        ));
+    }
     if options.copy {
         warnings.push(
-            "--copy keeps the original codecs but cuts are imprecise: ffmpeg can only start on keyframes",
+            "--copy keeps the original codecs but cuts are imprecise: ffmpeg can only start on keyframes"
+                .to_owned(),
         );
     }
-
-    let mut list_file: Option<NamedTempFile> = None;
-    let mut temp_dir: Option<tempfile::TempDir> = None;
-    let args = if plan.strategy == RenderStrategy::ConcatDemuxer && !options.copy {
-        // Re-encoded concat: render each span accurately, then join the
-        // finished segments with a stream copy. This keeps the command line
-        // short while avoiding the extra frames that inpoint/outpoint produce
-        // on sources with reordered (B-frame) GOPs.
-        let directory = tempfile::tempdir()?;
-        let mut paths = Vec::with_capacity(plan.segments.len());
-        // Keep intermediate spans in the same container as the final output so
-        // the copy join preserves the right codec (PCM for WAV, AAC for MP4).
-        let segment_extension = output
-            .extension()
-            .and_then(OsStr::to_str)
-            .unwrap_or("mp4")
-            .to_ascii_lowercase();
-        for (index, segment) in plan.segments.iter().enumerate() {
-            let path = directory
-                .path()
-                .join(format!("segment-{index:05}.{segment_extension}"));
-            let single = RenderPlan {
-                segments: vec![*segment],
-                strategy: RenderStrategy::FilterScript,
-            };
-            let mut segment_args = ffmpeg_args(&single, input, &path, &options, None);
-            let insert_at = segment_args.len() - 1;
-            segment_args.insert(insert_at, "0".to_owned());
-            segment_args.insert(insert_at, "-bf".to_owned());
-            run_ffmpeg(&ffmpeg, &segment_args)?;
-            paths.push(path);
-        }
-        let mut file = NamedTempFile::new()?;
-        file.write_all(segment_concat_list(&paths).as_bytes())?;
-        file.flush()?;
-        list_file = Some(file);
-        let copy_options = RenderOptions {
-            copy: true,
-            ..options.clone()
-        };
-        temp_dir = Some(directory);
-        ffmpeg_args(
-            &plan,
-            input,
-            output,
-            &copy_options,
-            list_file.as_ref().map(NamedTempFile::path),
-        )
-    } else {
-        if plan.strategy == RenderStrategy::ConcatDemuxer {
-            let mut file = NamedTempFile::new()?;
-            file.write_all(concat_list(&plan, input).as_bytes())?;
-            file.flush()?;
-            list_file = Some(file);
-        }
-        ffmpeg_args(
-            &plan,
-            input,
-            output,
-            &options,
-            list_file.as_ref().map(NamedTempFile::path),
-        )
-    };
-    run_ffmpeg(&ffmpeg, &args)?;
-    drop(temp_dir);
-    Ok(RenderOutcome {
-        strategy: plan.strategy,
-        warnings,
-    })
+    (options, warnings)
 }
 
-fn run_ffmpeg(ffmpeg: &Path, args: &[String]) -> Result<(), RenderError> {
-    let result = Command::new(ffmpeg)
+/// Encodes every span of a concat-strategy plan with a bounded worker pool.
+fn encode_segments(
+    ffmpeg: &Path,
+    plan: &RenderPlan,
+    input: &Path,
+    paths: &[PathBuf],
+    options: &RenderOptions,
+    total: f64,
+    progress: Option<&(dyn Fn(RenderProgress) + Sync)>,
+) -> Result<(), RenderError> {
+    let count = plan.segments.len();
+    let next = AtomicUsize::new(0);
+    let done = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let first_error: Mutex<Option<RenderError>> = Mutex::new(None);
+    let encoded: Mutex<Vec<f64>> = Mutex::new(vec![0.0; count]);
+    let report = |index: usize, seconds: f64| {
+        if let Some(callback) = progress {
+            let fraction = {
+                let mut encoded = encoded
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                encoded[index] = seconds;
+                encoded.iter().sum::<f64>() / total
+            };
+            callback(RenderProgress {
+                segments_done: done.load(Ordering::SeqCst),
+                segments_total: count,
+                fraction: fraction.clamp(0.0, 1.0),
+            });
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..options.workers(count) {
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, Ordering::SeqCst);
+                    if index >= count || failed.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let segment = &plan.segments[index];
+                    let span = (segment.end - segment.start).to_f64();
+                    let args = segment_args(segment, input, &paths[index], options);
+                    let on_time = |seconds: f64| report(index, seconds.min(span));
+                    let result = if progress.is_some() {
+                        run_ffmpeg(ffmpeg, &args, Some(&on_time))
+                    } else {
+                        run_ffmpeg(ffmpeg, &args, None)
+                    };
+                    if let Err(error) = result {
+                        failed.store(true, Ordering::SeqCst);
+                        first_error
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .get_or_insert(error);
+                        break;
+                    }
+                    done.fetch_add(1, Ordering::SeqCst);
+                    report(index, span);
+                }
+            });
+        }
+    });
+    first_error
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .map_or(Ok(()), Err)
+}
+
+/// Runs ffmpeg, optionally streaming `-progress` output time to `on_time`.
+fn run_ffmpeg(
+    ffmpeg: &Path,
+    args: &[String],
+    on_time: Option<&dyn Fn(f64)>,
+) -> Result<(), RenderError> {
+    let spawn_error = |source| RenderError::Spawn {
+        tool: "ffmpeg".to_owned(),
+        source,
+    };
+    let Some(on_time) = on_time else {
+        let result = Command::new(ffmpeg)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(spawn_error)?;
+        return finish(result.status, &String::from_utf8_lossy(&result.stderr));
+    };
+    let mut child = Command::new(ffmpeg)
+        .args(["-progress", "pipe:2", "-nostats"])
         .args(args)
         .stdin(Stdio::null())
-        .output()
-        .map_err(|source| RenderError::Spawn {
-            tool: "ffmpeg".to_owned(),
-            source,
-        })?;
-    if result.status.success() {
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(spawn_error)?;
+    let mut errors = String::new();
+    if let Some(stderr) = child.stderr.take() {
+        for line in BufReader::new(stderr).lines() {
+            let line = line?;
+            match progress_value(&line) {
+                Some(("out_time_us", value)) => {
+                    if let Ok(micros) = value.parse::<i64>() {
+                        #[allow(
+                            clippy::cast_precision_loss,
+                            reason = "output times are far below 2^53 microseconds"
+                        )]
+                        on_time(micros.max(0) as f64 / 1_000_000.0);
+                    }
+                }
+                Some(_) => {}
+                None => {
+                    errors.push_str(&line);
+                    errors.push('\n');
+                }
+            }
+        }
+    }
+    let status = child.wait()?;
+    finish(status, &errors)
+}
+
+/// Splits an ffmpeg `-progress` line (`key=value`, key in `[a-z0-9_]`).
+fn progress_value(line: &str) -> Option<(&str, &str)> {
+    let (key, value) = line.split_once('=')?;
+    (!key.is_empty()
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'))
+    .then_some((key, value.trim()))
+}
+
+fn finish(status: std::process::ExitStatus, stderr: &str) -> Result<(), RenderError> {
+    if status.success() {
         Ok(())
     } else {
         Err(RenderError::ProcessFailed {
             tool: "ffmpeg".to_owned(),
-            status: result.status.to_string(),
-            stderr: String::from_utf8_lossy(&result.stderr).trim().to_owned(),
+            status: status.to_string(),
+            stderr: stderr.trim().to_owned(),
         })
     }
 }
@@ -637,6 +1175,7 @@ mod tests {
             merge_gap: Rational::ZERO,
             silent_speed: speed,
             frame_rate: Some(FrameRate::new(10, 1).unwrap()),
+            overrides: crate::analysis::EditOverrides::default(),
         }
     }
 
@@ -1087,5 +1626,176 @@ mod tests {
         let info = probe_file(&output).unwrap();
         assert_eq!(info.video.unwrap().codec, "h264");
         assert_eq!(info.audio[0].codec, "aac");
+    }
+
+    #[test]
+    fn concat_segments_seek_before_input() {
+        // Item 4: an input seek (`-ss` before `-i`) makes ffmpeg start decoding
+        // at the span instead of at t = 0; `-t` must be the exact span length.
+        let rate = FrameRate::NTSC_2997;
+        let segment = RenderSegment {
+            start: Rational::from_frames(63, rate),
+            end: Rational::from_frames(153, rate),
+            speed: None,
+        };
+        let args = segment_args(
+            &segment,
+            Path::new("/media/in.mp4"),
+            Path::new("/tmp/segment-00000.mp4"),
+            &RenderOptions::default(),
+        );
+        let position = |flag: &str| args.iter().position(|arg| arg == flag).unwrap();
+        assert!(position("-ss") < position("-i"), "{args:?}");
+        assert_eq!(args[position("-ss") + 1], "2.102100");
+        // 90 frames * 1001/30000 s = 3.003 s exactly.
+        assert_eq!(args[position("-t") + 1], "3.003000");
+        assert!(position("-t") > position("-i"), "-t limits the output");
+        assert!(!args.iter().any(|arg| arg.contains("trim")));
+        assert!(args.windows(2).any(|pair| pair == ["-map_chapters", "-1"]));
+    }
+
+    #[test]
+    fn multi_stream_graph_trims_and_maps_every_audio_stream() {
+        let analysis = analyze_samples(&samples(), 16_000, &config(None)).unwrap();
+        let options = RenderOptions {
+            audio_stream_count: 2,
+            audio_tags: vec![
+                AudioTrackTags {
+                    language: Some("eng".to_owned()),
+                    title: None,
+                },
+                AudioTrackTags {
+                    language: Some("por".to_owned()),
+                    title: Some("Guest".to_owned()),
+                },
+            ],
+            ..RenderOptions::default()
+        };
+        let plan = plan(&analysis, &options);
+        let script = filter_script(&plan, &options);
+        assert!(script.contains("[0:a:0]atrim=start=0.000000:end=1.000000"));
+        assert!(script.contains("[0:a:1]atrim=start=2.000000:end=3.000000"));
+        assert!(script.contains("[v0][a0_0][a0_1][v1][a1_0][a1_1]concat=n=2:v=1:a=2"));
+        assert!(script.ends_with("[outv][outa0][outa1]"));
+        let args = ffmpeg_args(
+            &plan,
+            Path::new("/media/in.mkv"),
+            Path::new("/media/out.mkv"),
+            &options,
+            None,
+        );
+        for pair in [
+            ["-map", "[outa0]"],
+            ["-map", "[outa1]"],
+            ["-metadata:s:a:0", "language=eng"],
+            ["-metadata:s:a:1", "language=por"],
+            ["-metadata:s:a:1", "title=Guest"],
+            ["-map_chapters", "-1"],
+        ] {
+            assert!(args.windows(2).any(|w| w == pair), "{pair:?} in {args:?}");
+        }
+    }
+
+    #[test]
+    fn single_stream_containers_mix_every_audio_stream() {
+        let analysis = analyze_samples(&samples(), 16_000, &config(None)).unwrap();
+        let options = RenderOptions {
+            has_video: false,
+            audio_stream_count: 3,
+            mix_audio: true,
+            ..RenderOptions::default()
+        };
+        let plan = plan(&analysis, &options);
+        let script = filter_script(&plan, &options);
+        assert!(script.contains("concat=n=2:v=0:a=3[outa0][outa1][outa2]"));
+        assert!(script.ends_with(";[outa0][outa1][outa2]amix=inputs=3:normalize=0[outa]"));
+        let segment = segment_args(
+            &plan.segments[0],
+            Path::new("/media/in.m4a"),
+            Path::new("/tmp/s.wav"),
+            &options,
+        );
+        assert!(segment.contains(&"[0:a:0][0:a:1][0:a:2]amix=inputs=3:normalize=0[a]".to_owned()));
+        assert!(is_single_audio_container(Path::new("x.WAV")));
+        assert!(!is_single_audio_container(Path::new("x.m4a")));
+    }
+
+    #[test]
+    fn concat_join_maps_every_audio_stream() {
+        let analysis = analyze_samples(&samples(), 16_000, &config(None)).unwrap();
+        let options = RenderOptions {
+            copy: true,
+            audio_stream_count: 2,
+            ..RenderOptions::default()
+        };
+        let args = ffmpeg_args_with_chapters(
+            &plan(&analysis, &options),
+            Path::new("/media/in.mp4"),
+            Path::new("/media/out.mp4"),
+            &options,
+            Some(Path::new("/tmp/list.txt")),
+            Some(Path::new("/tmp/chapters.txt")),
+        );
+        assert!(args.windows(2).any(|w| w == ["-map", "0:v:0"]));
+        assert!(args.windows(2).any(|w| w == ["-map", "0:a"]));
+        assert!(args.windows(2).any(|w| w == ["-map_chapters", "1"]));
+        assert!(
+            args.windows(4)
+                .any(|w| w == ["-f", "ffmetadata", "-i", "/tmp/chapters.txt"])
+        );
+    }
+
+    fn chapter(start: (i128, i128), end: (i128, i128), title: &str) -> ChapterInfo {
+        ChapterInfo {
+            start: Rational::new(start.0, start.1).unwrap(),
+            end: Rational::new(end.0, end.1).unwrap(),
+            title: Some(title.to_owned()),
+        }
+    }
+
+    #[test]
+    fn chapters_move_through_the_plan() {
+        // samples(): keep 0..1 and 2..3, cut 1..2 and 3..4; output is 2 s.
+        let analysis = analyze_samples(&samples(), 16_000, &config(None)).unwrap();
+        let chapters = [
+            chapter((0, 1), (3, 2), "Intro"),
+            // Starts inside the 1..2 cut: moves to the next kept point (1 s).
+            chapter((3, 2), (5, 2), "Moved"),
+            // Source 2.5 s is 0.5 s into the second kept span: 1 + 0.5.
+            chapter((5, 2), (7, 2), "Main"),
+            // Inside the trailing cut with nothing kept after it: dropped.
+            chapter((7, 2), (4, 1), "Outro"),
+        ];
+        let remapped = remap_chapters(&chapters, &analysis.plan);
+        let summary: Vec<(Rational, Rational, &str)> = remapped
+            .iter()
+            .map(|c| (c.start, c.end, c.title.as_deref().unwrap()))
+            .collect();
+        let sec = |n, d| Rational::new(n, d).unwrap();
+        assert_eq!(
+            summary,
+            vec![
+                (sec(0, 1), sec(1, 1), "Intro"),
+                (sec(1, 1), sec(3, 2), "Moved"),
+                (sec(3, 2), sec(2, 1), "Main"),
+            ]
+        );
+        let text = ffmetadata_chapters(&remapped);
+        assert!(
+            text.starts_with(";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000000\nSTART=0\nEND=1000000\n")
+        );
+        assert!(text.contains("START=1500000\nEND=2000000\ntitle=Main\n"));
+        assert_eq!(ffmetadata_escape("a=b;c#d\\e"), "a\\=b\\;c\\#d\\\\e");
+    }
+
+    #[test]
+    fn progress_lines_are_separated_from_errors() {
+        assert_eq!(
+            progress_value("out_time_us=1500000"),
+            Some(("out_time_us", "1500000"))
+        );
+        assert_eq!(progress_value("progress=end"), Some(("progress", "end")));
+        assert_eq!(progress_value("Option x=y not found."), None);
+        assert_eq!(progress_value("[aac @ 0x1] error"), None);
     }
 }

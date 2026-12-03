@@ -37,22 +37,26 @@ pub mod timecode;
 pub mod tool;
 
 pub use analysis::{
-    Analysis, AnalysisConfig, AnalysisError, Dbfs, DetectionThresholds, Edit, FrameConfig, Margins,
-    Seconds, SegmentPlan, SilenceRegion, StreamSelection, ThresholdSelection, TimeSpan,
-    analyze_file, analyze_frames, analyze_samples, atempo_chain, detect_silences,
-    frames_from_chunks, frames_from_samples, parse_margins, resolve_thresholds, sparkline,
+    Analysis, AnalysisConfig, AnalysisError, Dbfs, DetectionThresholds, Edit, EditOverrides,
+    FrameConfig, Margins, Seconds, SegmentPlan, SilenceRegion, StreamSelection, ThresholdSelection,
+    TimeSpan, analyze_file, analyze_frames, analyze_samples, atempo_chain, detect_silences,
+    frames_from_chunks, frames_from_samples, parse_margins, parse_range, resolve_thresholds,
+    sparkline,
 };
 pub use decode::{DecodeError, DecodeOptions, PcmDecoder, decode_all};
 pub use export::{
     ExportContext, ExportError, ExportFormat, Scan, TimelineClip, VideoInfo, compact_analysis,
     export,
 };
-pub use ffprobe::{AudioStream, MediaInfo, ProbeError, VideoStream, probe_file};
+pub use ffprobe::{
+    AudioStream, ChapterInfo, MediaInfo, ProbeError, StartTimecode, VideoStream, probe_file,
+};
 pub use preview::{DEFAULT_SPARKLINE_WIDTH, preview, render_preview};
 pub use rational::{FrameRate, Rational, RationalError};
 pub use render::{
-    DEFAULT_MAX_FILTER_SEGMENTS, RenderError, RenderOptions, RenderOutcome, RenderPlan,
-    RenderSegment, RenderStrategy, choose_strategy, ffmpeg_args, filter_script, render,
-    segment_concat_list,
+    AudioTrackTags, DEFAULT_MAX_FILTER_SEGMENTS, MAX_PARALLEL_SEGMENTS, RenderError, RenderOptions,
+    RenderOutcome, RenderPlan, RenderProgress, RenderSegment, RenderStrategy, choose_strategy,
+    ffmpeg_args, ffmpeg_args_with_chapters, filter_script, remap_chapters, render,
+    render_with_progress, segment_args, segment_concat_list,
 };
 pub use timecode::{Timecode, TimecodeError};

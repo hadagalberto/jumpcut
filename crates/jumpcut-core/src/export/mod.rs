@@ -442,6 +442,7 @@ mod tests {
             merge_gap: Rational::ZERO,
             silent_speed: None,
             frame_rate: Some(FrameRate::FPS_30),
+            overrides: crate::analysis::EditOverrides::default(),
         };
         crate::analysis::analyze_frames(&frames, &config, Rational::new(7, 1).unwrap(), 48_000)
             .unwrap()

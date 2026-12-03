@@ -121,13 +121,17 @@ impl Edit {
 pub struct SegmentPlan {
     /// Total source duration in seconds.
     pub source_duration: Rational,
+    /// End of the edit list: `source_duration` floored to the frame grid when
+    /// a frame rate is known (otherwise equal to it). Any sub-frame remainder
+    /// cannot be placed on an NLE timeline and is neither kept nor cut.
+    pub timeline_end: Rational,
     /// Frame rate boundaries were snapped to, when one was available.
     pub frame_rate: Option<FrameRate>,
     /// Resolved detection thresholds.
     pub thresholds: DetectionThresholds,
     /// Raw detected silence regions, before margins and cleanup.
     pub silence_regions: Vec<SilenceRegion>,
-    /// Contiguous edits covering `[0, source_duration)`.
+    /// Contiguous edits covering `[0, timeline_end)`.
     pub edits: Vec<Edit>,
 }
 
@@ -180,6 +184,57 @@ impl SegmentPlan {
     pub fn edit_count(&self) -> usize {
         self.edits.len()
     }
+
+    /// Maps a source time onto the rendered (record) timeline.
+    ///
+    /// A time inside a kept or sped-up edit maps to its exact record position.
+    /// A time inside a cut maps to the record position where the next retained
+    /// edit starts, with `exact == false`. Times at or after the end of the
+    /// last retained media return `None`.
+    #[must_use]
+    pub fn source_to_record(&self, time: Rational) -> Option<RecordPosition> {
+        let mut cursor = Rational::ZERO;
+        let mut pending_cut = false;
+        for edit in &self.edits {
+            let span = edit.span();
+            match edit {
+                Edit::Cut { .. } => {
+                    if time >= span.start && time < span.end {
+                        pending_cut = true;
+                    }
+                }
+                Edit::Keep { .. } | Edit::SpeedUp { .. } => {
+                    if pending_cut {
+                        return Some(RecordPosition {
+                            record: cursor,
+                            exact: false,
+                        });
+                    }
+                    let ratio = match edit {
+                        Edit::SpeedUp { speed, .. } => speed_ratio(*speed),
+                        _ => Rational::ONE,
+                    };
+                    if time >= span.start && time < span.end {
+                        return Some(RecordPosition {
+                            record: cursor + (time - span.start) / ratio,
+                            exact: true,
+                        });
+                    }
+                    cursor += span.duration() / ratio;
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Result of [`SegmentPlan::source_to_record`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RecordPosition {
+    /// Position in the rendered timeline, in exact seconds.
+    pub record: Rational,
+    /// `false` when the source time was cut and `record` is the next kept point.
+    pub exact: bool,
 }
 
 fn speed_ratio(speed: f64) -> Rational {
@@ -301,6 +356,14 @@ fn build_edits(cuts: Vec<Span>, duration: Rational, silent_speed: Option<f64>) -
 }
 
 /// Builds the complete plan from raw silence regions.
+///
+/// When a frame rate is known, the edit list ends at the last whole frame of
+/// the source ([`SegmentPlan::timeline_end`]): container durations are rarely
+/// frame aligned, and an NLE rejects a final clip that ends between frames.
+///
+/// Manual [`EditOverrides`] are applied after margins: a forced cut removes
+/// exactly its range, and a forced keep survives silence detection, gap
+/// merging and minimum-clip absorption.
 #[must_use]
 pub fn build_plan(
     silences: &[SilenceRegion],
@@ -308,6 +371,12 @@ pub fn build_plan(
     source_duration: Rational,
     thresholds: DetectionThresholds,
 ) -> SegmentPlan {
+    let timeline_end = config
+        .frame_rate
+        .map_or(source_duration, |rate| {
+            source_duration.floored_to_frame(rate)
+        })
+        .max(Rational::ZERO);
     let mut cuts: Vec<Span> = Vec::new();
     for region in silences {
         if region.duration() < config.min_silence {
@@ -320,23 +389,151 @@ pub fn build_plan(
         }
     }
 
-    let mut cuts = merge_close_cuts(cuts, config.merge_gap, source_duration);
+    let keeps: Vec<Span> = config
+        .overrides
+        .keep
+        .iter()
+        .map(|span| match config.frame_rate {
+            // Widen forced keeps to whole frames so snapping never trims them.
+            Some(rate) => (
+                span.start.floored_to_frame(rate),
+                span.end.ceiled_to_frame(rate),
+            ),
+            None => (span.start, span.end),
+        })
+        .collect();
+    let mut cuts = subtract_spans(cuts, &keeps);
+    cuts.extend(
+        config
+            .overrides
+            .cut
+            .iter()
+            .map(|span| (span.start, span.end)),
+    );
+
+    let mut cuts = merge_close_cuts(cuts, config.merge_gap, timeline_end);
     if let Some(rate) = config.frame_rate {
         for (start, end) in &mut cuts {
             *start = start.snapped_to_frame(rate);
             *end = end.snapped_to_frame(rate);
         }
     }
-    let cuts = enforce_min_clip(cuts, source_duration, config.min_clip);
-    let edits = build_edits(cuts, source_duration, config.silent_speed);
+    let cuts = enforce_min_clip(cuts, timeline_end, config.min_clip);
+    // Gap merging and min-clip only ever grow cuts; take forced keeps back out.
+    let cuts = normalize_cuts(subtract_spans(cuts, &keeps), timeline_end);
+    let mut edits = build_edits(cuts, timeline_end, config.silent_speed);
+    if config.overrides.invert {
+        edits = invert_edits(edits);
+    }
 
     SegmentPlan {
         source_duration,
+        timeline_end,
         frame_rate: config.frame_rate,
         thresholds,
         silence_regions: silences.to_vec(),
         edits,
     }
+}
+
+/// Removes every `holes` range from `spans`, splitting spans where needed.
+fn subtract_spans(spans: Vec<Span>, holes: &[Span]) -> Vec<Span> {
+    let mut result = spans;
+    for &(hole_start, hole_end) in holes {
+        if hole_start >= hole_end {
+            continue;
+        }
+        let mut next = Vec::with_capacity(result.len() + 1);
+        for (start, end) in result {
+            if end <= hole_start || start >= hole_end {
+                next.push((start, end));
+                continue;
+            }
+            if start < hole_start {
+                next.push((start, hole_start));
+            }
+            if end > hole_end {
+                next.push((hole_end, end));
+            }
+        }
+        result = next;
+    }
+    result
+}
+
+/// Swaps kept and cut edits, for reviewing what a plan removes.
+fn invert_edits(edits: Vec<Edit>) -> Vec<Edit> {
+    edits
+        .into_iter()
+        .map(|edit| match edit {
+            Edit::Keep { span } => Edit::Cut { span },
+            Edit::Cut { span } => Edit::Keep { span },
+            // Validation rejects `invert` together with silent speed.
+            speed @ Edit::SpeedUp { .. } => speed,
+        })
+        .collect()
+}
+
+/// Manual edit ranges and the review inversion (`--keep`, `--cut`, `--invert`).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct EditOverrides {
+    /// Source ranges that are always kept, even when silent.
+    pub keep: Vec<TimeSpan>,
+    /// Source ranges that are always removed, even when speech is detected.
+    pub cut: Vec<TimeSpan>,
+    /// Keep only what the plan would otherwise remove.
+    pub invert: bool,
+}
+
+/// Parses a `START-END` range in seconds (`12.5`, `12.5s`, `500ms`) or clock
+/// time (`MM:SS`, `HH:MM:SS`, optionally with `.fff`). `START..END` is also
+/// accepted.
+///
+/// # Errors
+///
+/// Returns [`AnalysisError::InvalidRange`](super::AnalysisError::InvalidRange)
+/// when either bound is malformed or `END` is not after `START`.
+pub fn parse_range(text: &str) -> Result<TimeSpan, super::AnalysisError> {
+    let invalid = || super::AnalysisError::InvalidRange(text.to_owned());
+    let trimmed = text.trim();
+    let (left, right) = trimmed
+        .split_once("..")
+        .or_else(|| trimmed.split_once('-'))
+        .ok_or_else(invalid)?;
+    let start = parse_bound(left).ok_or_else(invalid)?;
+    let end = parse_bound(right).ok_or_else(invalid)?;
+    if end <= start {
+        return Err(invalid());
+    }
+    Ok(TimeSpan { start, end })
+}
+
+fn parse_bound(text: &str) -> Option<Rational> {
+    use std::str::FromStr;
+    let text = text.trim();
+    if !text.contains(':') {
+        return super::Seconds::from_str(text).ok().map(|seconds| seconds.0);
+    }
+    let parts: Vec<&str> = text.split(':').collect();
+    if parts.len() > 3 {
+        return None;
+    }
+    let (last, whole) = parts.split_last()?;
+    let mut total = Rational::ZERO;
+    for part in whole {
+        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        total = total * Rational::from(60_i64) + Rational::parse(part).ok()?;
+    }
+    if last.is_empty() || last.starts_with('-') || last.starts_with('+') {
+        return None;
+    }
+    let seconds = Rational::parse(last).ok()?;
+    if seconds >= Rational::from(60_i64) {
+        return None;
+    }
+    Some(total * Rational::from(60_i64) + seconds)
 }
 
 /// Splits a speed-up factor into chained `atempo` factors ffmpeg accepts.
@@ -429,6 +626,7 @@ mod tests {
             merge_gap: Rational::ZERO,
             silent_speed: None,
             frame_rate: None,
+            overrides: crate::analysis::EditOverrides::default(),
         }
     }
 
@@ -602,5 +800,218 @@ mod tests {
             }
         );
         assert!(parse_margins("abc").is_err());
+    }
+
+    #[test]
+    fn final_edit_ends_on_the_frame_grid() {
+        // Improvement item 3: a 10 s container at 29.97 fps holds
+        // 10 * 30000/1001 = 299.7 frames. The plan ends at the last whole
+        // frame, 299 * 1001/30000 s, never past the media.
+        let mut cfg = config();
+        cfg.frame_rate = Some(FrameRate::NTSC_2997);
+        let plan = build_plan(
+            &[region(3, 5)],
+            &cfg,
+            Rational::new(10, 1).unwrap(),
+            thresholds(),
+        );
+        let end = Rational::new(299 * 1001, 30_000).unwrap();
+        assert_eq!(plan.timeline_end, end);
+        assert_eq!(plan.source_duration, Rational::new(10, 1).unwrap());
+        assert_eq!(plan.edits.last().unwrap().span().end, end);
+        assert_eq!(plan.kept_segments().last().unwrap().end, end);
+
+        // Without a frame rate nothing is floored.
+        let plan = build_plan(
+            &[region(3, 5)],
+            &config(),
+            Rational::new(10, 1).unwrap(),
+            thresholds(),
+        );
+        assert_eq!(plan.timeline_end, Rational::new(10, 1).unwrap());
+    }
+
+    /// Hand-built 10 s loudness fixture at a 0.1 s hop: speech (-6 dBFS) at
+    /// 0-2 s, 5-8 s and 9-10 s; digital silence (-100 dBFS) at 2-5 s and 8-9 s.
+    fn overrides_fixture(overrides: EditOverrides, min_clip: Rational) -> SegmentPlan {
+        let hop = Rational::new(1, 10).unwrap();
+        let mut frames = Vec::new();
+        for (level, count) in [
+            (-6.0, 20),
+            (-100.0, 30),
+            (-6.0, 30),
+            (-100.0, 10),
+            (-6.0, 10),
+        ] {
+            for _ in 0..count {
+                let index = frames.len() as u64;
+                frames.push(AudioFrame {
+                    index,
+                    start: Rational::new(i128::from(index), 10).unwrap(),
+                    duration: hop,
+                    window_duration: hop,
+                    rms_dbfs: level,
+                    peak_dbfs: level,
+                });
+            }
+        }
+        let mut cfg = config();
+        cfg.min_silence = Rational::new(1, 2).unwrap();
+        cfg.min_clip = min_clip;
+        cfg.overrides = overrides;
+        crate::analysis::analyze_frames(&frames, &cfg, Rational::new(10, 1).unwrap(), 16_000)
+            .unwrap()
+            .plan
+    }
+
+    fn spans(list: &[(i128, i128)]) -> Vec<TimeSpan> {
+        list.iter()
+            .map(|&(start, end)| TimeSpan {
+                start: Rational::new(start, 1).unwrap(),
+                end: Rational::new(end, 1).unwrap(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn forced_keep_overrides_detected_silence() {
+        let baseline = overrides_fixture(EditOverrides::default(), Rational::ZERO);
+        assert_eq!(baseline.cut_segments(), spans(&[(2, 5), (8, 9)]));
+
+        let keep = EditOverrides {
+            keep: spans(&[(3, 4)]),
+            ..EditOverrides::default()
+        };
+        let plan = overrides_fixture(keep.clone(), Rational::ZERO);
+        assert_eq!(
+            plan.kept_segments(),
+            spans(&[(0, 2), (3, 4), (5, 8), (9, 10)])
+        );
+        // A forced keep shorter than --min-clip is still kept.
+        let plan = overrides_fixture(keep, Rational::new(2, 1).unwrap());
+        assert!(plan.kept_segments().contains(&spans(&[(3, 4)])[0]));
+    }
+
+    #[test]
+    fn forced_cut_removes_speech() {
+        let plan = overrides_fixture(
+            EditOverrides {
+                cut: spans(&[(6, 7)]),
+                ..EditOverrides::default()
+            },
+            Rational::ZERO,
+        );
+        assert_eq!(plan.cut_segments(), spans(&[(2, 5), (6, 7), (8, 9)]));
+        assert_eq!(
+            plan.kept_segments(),
+            spans(&[(0, 2), (5, 6), (7, 8), (9, 10)])
+        );
+    }
+
+    #[test]
+    fn invert_yields_the_complement_of_kept_spans() {
+        let plan = overrides_fixture(
+            EditOverrides {
+                invert: true,
+                ..EditOverrides::default()
+            },
+            Rational::ZERO,
+        );
+        assert_eq!(plan.kept_segments(), spans(&[(2, 5), (8, 9)]));
+        assert_eq!(plan.cut_segments(), spans(&[(0, 2), (5, 8), (9, 10)]));
+        assert_eq!(plan.output_duration(), Rational::new(4, 1).unwrap());
+    }
+
+    #[test]
+    fn parses_ranges_in_seconds_and_clock_time() {
+        let range = |text: &str| parse_range(text).map(|span| (span.start, span.end));
+        let sec = |n: i128, d: i128| Rational::new(n, d).unwrap();
+        assert_eq!(range("10-20").unwrap(), (sec(10, 1), sec(20, 1)));
+        assert_eq!(range("1.5s-3s").unwrap(), (sec(3, 2), sec(3, 1)));
+        assert_eq!(range("500ms..2s").unwrap(), (sec(1, 2), sec(2, 1)));
+        assert_eq!(range("1:00-1:30.5").unwrap(), (sec(60, 1), sec(181, 2)));
+        assert_eq!(
+            range("01:00:00-01:00:10").unwrap(),
+            (sec(3600, 1), sec(3610, 1))
+        );
+        for bad in [
+            "",
+            "10",
+            "20-10",
+            "5-5",
+            "a-b",
+            "1:60-2:00",
+            "1:2:3:4-5",
+            "-1-2",
+        ] {
+            assert!(parse_range(bad).is_err(), "{bad} should be rejected");
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn kept_and_inverted_spans_tile_the_timeline(
+            levels in proptest::collection::vec(
+                proptest::prop_oneof![proptest::strategy::Just(-100.0), proptest::strategy::Just(-6.0)],
+                1..120
+            ),
+            keep in proptest::option::of((0_i128..100, 1_i128..40)),
+            cut in proptest::option::of((0_i128..100, 1_i128..40)),
+            snap in proptest::bool::ANY,
+            margin in 0_i128..15,
+            min_clip in 0_i128..30,
+        ) {
+            let frames: Vec<AudioFrame> = levels.iter().enumerate().map(|(index, &level)| AudioFrame {
+                index: index as u64,
+                start: Rational::new(index as i128, 100).unwrap(),
+                duration: Rational::new(1, 100).unwrap(),
+                window_duration: Rational::new(3, 100).unwrap(),
+                rms_dbfs: level,
+                peak_dbfs: level,
+            }).collect();
+            // Source durations are rarely frame aligned: 0.01 s steps at 30 fps.
+            let duration = Rational::new(levels.len() as i128 + 2, 100).unwrap();
+            let span = |(start, length): (i128, i128)| TimeSpan {
+                start: Rational::new(start, 100).unwrap(),
+                end: Rational::new(start + length, 100).unwrap(),
+            };
+            let mut cfg = config();
+            cfg.min_silence = Rational::new(5, 100).unwrap();
+            cfg.margins = Margins { before: Rational::new(margin, 100).unwrap(), after: Rational::new(margin, 100).unwrap() };
+            cfg.min_clip = Rational::new(min_clip, 100).unwrap();
+            cfg.frame_rate = snap.then_some(FrameRate::FPS_30);
+            cfg.overrides.keep = keep.map(span).into_iter().collect();
+            cfg.overrides.cut = cut.map(span).into_iter().collect();
+            let normal = crate::analysis::analyze_frames(&frames, &cfg, duration, 16_000).unwrap().plan;
+            cfg.overrides.invert = true;
+            let inverted = crate::analysis::analyze_frames(&frames, &cfg, duration, 16_000).unwrap().plan;
+
+            // The inverted plan keeps exactly what the normal plan cuts, so
+            // together the kept spans tile [0, timeline_end] with no overlap.
+            let mut all: Vec<TimeSpan> = normal.kept_segments();
+            all.extend(inverted.kept_segments());
+            all.sort_by_key(|span| span.start);
+            let mut cursor = Rational::ZERO;
+            for span in &all {
+                proptest::prop_assert_eq!(span.start, cursor, "gap or overlap in {:?}", all);
+                proptest::prop_assert!(span.end > span.start);
+                cursor = span.end;
+            }
+            proptest::prop_assert_eq!(cursor, normal.timeline_end);
+            proptest::prop_assert_eq!(normal.timeline_end, inverted.timeline_end);
+            if !snap {
+                proptest::prop_assert_eq!(normal.timeline_end, duration);
+            }
+            // A forced keep is always fully retained by the normal plan.
+            if let Some(range) = keep.map(span) {
+                let end = range.end.min(normal.timeline_end);
+                if range.start < end {
+                    proptest::prop_assert!(
+                        normal.kept_segments().iter().any(|kept| kept.start <= range.start && kept.end >= end),
+                        "forced keep {:?} not retained in {:?}", range, normal.edits
+                    );
+                }
+            }
+        }
     }
 }

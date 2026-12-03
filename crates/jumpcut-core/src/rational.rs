@@ -261,6 +261,18 @@ impl Rational {
     pub fn snapped_to_frame(self, rate: FrameRate) -> Self {
         Self::from_frames(self.frame_count(rate), rate)
     }
+
+    /// The last frame boundary at or before this time: `floor(t / frame) * frame`.
+    #[must_use]
+    pub fn floored_to_frame(self, rate: FrameRate) -> Self {
+        Self::from_frames((self * rate.0).floor(), rate)
+    }
+
+    /// The first frame boundary at or after this time.
+    #[must_use]
+    pub fn ceiled_to_frame(self, rate: FrameRate) -> Self {
+        Self::from_frames(-(-(self * rate.0)).floor(), rate)
+    }
 }
 
 impl Default for Rational {

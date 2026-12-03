@@ -90,6 +90,34 @@ pub struct AudioStream {
     pub channels: u16,
     /// Stream duration in seconds.
     pub duration: Option<Rational>,
+    /// ISO 639 language tag, when the container stores one.
+    pub language: Option<String>,
+    /// Stream title tag (for example a speaker name), when present.
+    pub title: Option<String>,
+}
+
+/// A start timecode declared by the media (`tmcd` track or `timecode` tag).
+///
+/// Cameras, field recorders and broadcast files commonly start at
+/// `01:00:00:00` instead of zero. NLEs conform EDL/XML source times against
+/// this label, so exporters must add it to every source position.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct StartTimecode {
+    /// The label exactly as the media declares it, e.g. `01:00:00;00`.
+    pub label: String,
+    /// Elapsed frames from `00:00:00:00` to the label at [`Self::frame_rate`].
+    pub frames: u64,
+    /// Frame rate the label counts in (the video rate, or 30 fps without video).
+    pub frame_rate: FrameRate,
+    /// Whether the label uses drop-frame counting (`;` before the frames).
+    pub drop_frame: bool,
+}
+
+impl StartTimecode {
+    /// Offset of the first media sample from `00:00:00:00`, in exact seconds.
+    pub fn seconds(&self) -> Rational {
+        Rational::from_frames(i128::from(self.frames), self.frame_rate)
+    }
 }
 
 /// One embedded chapter.
@@ -118,11 +146,11 @@ pub struct MediaInfo {
     pub audio: Vec<AudioStream>,
     /// Number of subtitle streams (which rendering cannot currently preserve).
     pub subtitle_count: usize,
-    /// Source start timecode as a frame offset, when the media declares one.
+    /// Source start timecode, when the media declares one.
     ///
     /// Camera and broadcast files often start at `01:00:00:00` rather than
     /// zero; exporters add this offset so source timecodes are conformable.
-    pub start_timecode: Option<u64>,
+    pub start_timecode: Option<StartTimecode>,
     /// Embedded chapters, in container order.
     pub chapters: Vec<ChapterInfo>,
 }
@@ -170,6 +198,7 @@ struct RawFormat {
 struct RawTags {
     timecode: Option<String>,
     title: Option<String>,
+    language: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -265,6 +294,8 @@ fn convert(tool_output: RawProbe, path: &Path) -> MediaInfo {
                         .unwrap_or(0),
                     channels: stream.channels.unwrap_or(0),
                     duration: parse_duration(stream.duration.as_ref()),
+                    language: non_empty(stream.tags.language.as_ref()),
+                    title: non_empty(stream.tags.title.as_ref()),
                 });
             }
             Some("subtitle") => subtitle_count += 1,
@@ -278,11 +309,21 @@ fn convert(tool_output: RawProbe, path: &Path) -> MediaInfo {
         .as_ref()
         .and_then(|video| video.frame_rate)
         .unwrap_or(FrameRate::FPS_30);
-    let start_timecode = timecode_text.and_then(|text| {
-        let drop_frame = text.contains(';');
-        Timecode::parse(&text, rate, drop_frame)
+    let start_timecode = timecode_text.and_then(|label| {
+        // SMPTE 12M: a `;` (or `.`) before the frame field marks drop-frame
+        // counting. Drop-frame is only defined for NTSC rates; a `;` label on
+        // any other rate is read as non-drop rather than rejected.
+        let drop_frame =
+            (label.contains(';') || label.contains('.')) && rate.drop_frames_per_minute().is_some();
+        let normalized = label.replace('.', ";");
+        Timecode::parse(&normalized, rate, drop_frame)
             .ok()
-            .map(Timecode::frames)
+            .map(|timecode| StartTimecode {
+                frames: timecode.frames(),
+                frame_rate: rate,
+                drop_frame,
+                label,
+            })
     });
     let chapters = chapters
         .into_iter()
@@ -421,11 +462,12 @@ mod tests {
         )
         .unwrap();
         let info = convert(raw, Path::new("camera.mov"));
-        assert_eq!(info.start_timecode, Some(107_892));
+        let timecode = info.start_timecode.expect("timecode tag was parsed");
+        assert_eq!(timecode.frames, 107_892);
+        assert!(timecode.drop_frame);
+        assert_eq!(timecode.label, "01:00:00;00");
         assert_eq!(
-            info.start_timecode
-                .map(|frames| Rational::from_frames(i128::from(frames), FrameRate::NTSC_2997))
-                .unwrap(),
+            timecode.seconds(),
             Rational::new(107_892 * 1_001, 30_000).unwrap()
         );
     }
@@ -443,7 +485,10 @@ mod tests {
         )
         .unwrap();
         let info = convert(raw, Path::new("clip.mp4"));
-        assert_eq!(info.start_timecode, Some(150));
+        // Non-drop 30 fps: 5 s * 30 = 150 frames.
+        let timecode = info.start_timecode.unwrap();
+        assert_eq!(timecode.frames, 150);
+        assert!(!timecode.drop_frame);
         assert_eq!(info.chapters.len(), 2);
         assert_eq!(info.chapters[1].title.as_deref(), Some("Main"));
         assert_eq!(info.chapters[1].start, Rational::new(3, 1).unwrap());

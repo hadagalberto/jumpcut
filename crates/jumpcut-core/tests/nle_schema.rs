@@ -72,6 +72,7 @@ fn fixture() -> Analysis {
         merge_gap: Rational::ZERO,
         silent_speed: None,
         frame_rate: Some(FrameRate::FPS_30),
+        overrides: jumpcut_core::EditOverrides::default(),
     };
     analyze_frames(&frames, &config, Rational::new(7, 1).unwrap(), 48_000).unwrap()
 }
@@ -1202,6 +1203,7 @@ fn fcpxml_speedup_uses_the_dtd_named_timept_element() {
         merge_gap: Rational::ZERO,
         silent_speed: Some(4.0),
         frame_rate: Some(FrameRate::FPS_30),
+        overrides: jumpcut_core::EditOverrides::default(),
     };
     let analysis = analyze_samples(&samples, 16_000, &config).unwrap();
     assert!(

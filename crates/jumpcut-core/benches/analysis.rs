@@ -36,6 +36,7 @@ fn analysis_config() -> AnalysisConfig {
         merge_gap: Rational::ZERO,
         silent_speed: None,
         frame_rate: Some(FrameRate::NTSC_2997),
+        overrides: jumpcut_core::EditOverrides::default(),
     }
 }
 

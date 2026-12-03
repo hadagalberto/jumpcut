@@ -190,6 +190,7 @@ fn settings(options: &AnalyzeOptions) -> Result<(AnalysisConfig, StreamSelection
         merge_gap: options.merge_gap.0,
         silent_speed: options.silent_speed,
         frame_rate: options.fps,
+        overrides: jumpcut_core::EditOverrides::default(),
     };
     config.validate()?;
     let selection = if options.combine_streams {

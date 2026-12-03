@@ -115,6 +115,7 @@ mod tests {
             merge_gap: Rational::ZERO,
             silent_speed: None,
             frame_rate: Some(FrameRate::FPS_30),
+            overrides: crate::analysis::EditOverrides::default(),
         };
         let duration = Rational::new(levels.len() as i128, 10).unwrap();
         analyze_frames(&frames, &config, duration, 48_000).unwrap()

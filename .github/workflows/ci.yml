@@ -43,7 +43,7 @@ jobs:
           path: ~/ffmpeg-static
           key: ffmpeg-static-${{ env.FFMPEG_LINUX_SHA256 }}
 
-      - name: Download static ffmpeg (Linux)
+      - name: Install ffmpeg (Linux)
         if: runner.os == 'Linux' && steps.ffmpeg-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |

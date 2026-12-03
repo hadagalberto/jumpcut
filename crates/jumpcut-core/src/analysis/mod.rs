@@ -32,7 +32,8 @@ pub use frame::{
     frames_from_samples,
 };
 pub use plan::{
-    Edit, Margins, SegmentPlan, TimeSpan, atempo_chain, build_plan, parse_margins, sparkline,
+    Edit, EditOverrides, Margins, RecordPosition, SegmentPlan, TimeSpan, atempo_chain, build_plan,
+    parse_margins, parse_range, sparkline,
 };
 pub use threshold::{DetectionThresholds, ThresholdSelection, auto_threshold, resolve_thresholds};
 
@@ -53,6 +54,9 @@ pub enum AnalysisError {
     /// A margin specification could not be parsed.
     #[error("invalid margin `{0}`; expected a duration or `before,after`")]
     InvalidMargin(String),
+    /// A `--keep`/`--cut` range could not be parsed.
+    #[error("invalid range `{0}`; expected START-END in seconds or HH:MM:SS, with END after START")]
+    InvalidRange(String),
     /// The supplied configuration is internally inconsistent.
     #[error("invalid analysis configuration: {0}")]
     InvalidConfig(String),
@@ -150,6 +154,8 @@ pub struct AnalysisConfig {
     pub silent_speed: Option<f64>,
     /// Frame rate to snap cut boundaries to, when known.
     pub frame_rate: Option<FrameRate>,
+    /// Manual keep/cut ranges and the review inversion.
+    pub overrides: EditOverrides,
 }
 
 impl Default for AnalysisConfig {
@@ -164,6 +170,7 @@ impl Default for AnalysisConfig {
             merge_gap: Rational::ZERO,
             silent_speed: None,
             frame_rate: None,
+            overrides: EditOverrides::default(),
         }
     }
 }
@@ -199,6 +206,16 @@ impl AnalysisConfig {
         if let Some(speed) = self.silent_speed {
             if !speed.is_finite() || speed <= 1.0 {
                 return Err(bad("silent speed must be a finite number greater than 1"));
+            }
+            if self.overrides.invert {
+                return Err(bad(
+                    "--invert cannot be combined with --silent-speed (nothing is removed)",
+                ));
+            }
+        }
+        for span in self.overrides.keep.iter().chain(&self.overrides.cut) {
+            if span.start.is_negative() || span.end <= span.start {
+                return Err(bad("manual ranges need 0 <= START < END"));
             }
         }
         Ok(())
@@ -464,7 +481,19 @@ mod tests {
             let analysis = analyze_frames(&frames, &config, duration, 16_000).unwrap();
             let plan = &analysis.plan;
 
-            // Edits are sorted, non-overlapping and cover [0, duration).
+            // Improvement item 3: with a frame rate the edit list ends at the
+            // last whole frame (floor(duration / frame) * frame), not at the
+            // container duration; without one it ends at the duration.
+            let end = if snap {
+                let frames = (duration * FrameRate::FPS_30.as_rational()).floor();
+                FrameRate::FPS_30.duration_of_frames(frames)
+            } else {
+                duration
+            };
+            prop_assert_eq!(plan.timeline_end, end);
+            prop_assert!(end <= duration);
+
+            // Edits are sorted, non-overlapping and cover [0, end).
             let mut cursor = Rational::ZERO;
             for edit in &plan.edits {
                 let span = edit.span();
@@ -472,10 +501,10 @@ mod tests {
                 prop_assert!(span.end >= span.start);
                 cursor = span.end;
             }
-            prop_assert_eq!(cursor, duration);
+            prop_assert_eq!(cursor, end);
 
             let total = plan.edits.iter().fold(Rational::ZERO, |sum, edit| sum + edit.span().duration());
-            prop_assert_eq!(total, duration);
+            prop_assert_eq!(total, end);
 
             // A cut never appears as a retained segment and vice versa.
             let kept = plan.kept_segments();
@@ -497,14 +526,15 @@ mod tests {
                 prop_assert_eq!(plan.removed_duration(), Rational::ZERO);
                 prop_assert!(plan.output_duration() < duration);
             } else {
-                prop_assert_eq!(plan.removed_duration() + plan.output_duration(), duration);
+                prop_assert_eq!(plan.removed_duration() + plan.output_duration(), end);
             }
 
             if snap {
                 for edit in &plan.edits {
                     let span = edit.span();
                     for boundary in [span.start, span.end] {
-                        if boundary > Rational::ZERO && boundary < duration {
+                        // Every boundary, including the final one, is on the grid.
+                        if boundary > Rational::ZERO {
                             let rate = FrameRate::FPS_30;
                             prop_assert_eq!(boundary, rate.duration_of_frames(boundary.frame_count(rate)));
                         }
