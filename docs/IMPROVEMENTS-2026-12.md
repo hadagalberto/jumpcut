@@ -13,8 +13,8 @@ formula written out in the test (SMPTE drop-frame, frame-grid rationals).
 | 3 | Frame-aligned NLE timelines | PARTIAL | `plan::tests::final_edit_ends_on_the_frame_grid`; `tests/nle_schema.rs::every_fcpxml_time_is_a_whole_frame` (proptest, 5 rates, FCPXML + xmeml + EDL); corrected `analysis::tests::plan_invariants_hold` |
 | 4 | Seeked, parallel segment encodes | DONE | `render::tests::concat_segments_seek_before_input`; `tests/render_accuracy.rs::seeked_segments_keep_exact_frame_count`; benchmark in `CONTRIBUTING.md` |
 | 5 | README commands and release claim | DONE | `crates/jumpcut/tests/readme_commands.rs::every_readme_command_parses`, `word_splitter_handles_quotes_redirects_and_comments` |
-| 6 | Chapters and subtitles | PARTIAL | `tests/render_streams.rs::chapters_are_remapped_through_the_plan_and_subtitles_are_reported`; `render::tests::chapters_move_through_the_plan` |
-| 7 | CLI robustness | DONE | `crates/jumpcut/tests/cli_ux.rs`: `broken_stdout_pipe_exits_cleanly`, `negative_threshold_without_equals_parses`, `video_without_audio_has_a_clear_error`; `tests/render_accuracy.rs::progress_reports_every_segment_and_completes`; `render::tests::progress_lines_are_separated_from_errors` |
+| 6 | Chapters and subtitles | PARTIAL | `tests/render_streams.rs::chapters_are_remapped_through_the_plan`, `subtitle_cues_are_retimed_or_warned`; `render::tests::chapters_move_through_the_plan` |
+| 7 | CLI robustness | DONE | `crates/jumpcut/tests/cli_ux.rs`: `broken_stdout_pipe_exits_cleanly`, `negative_threshold_without_equals_parses`, `video_without_audio_has_a_clear_error`, `render_progress_is_drawn_on_a_terminal` (Linux, under `script(1)`); `tests/render_accuracy.rs::progress_reports_every_segment_and_completes`; `render::tests::progress_lines_are_separated_from_errors` |
 | 8 | Independent NLE oracle in CI | PARTIAL | CI job `nle-oracle`: `ci/check_dtd.sh`, `ci/nle_oracle.sh`, `ci/oracle_nle.py` |
 | 9 | `--keep`, `--cut`, `--invert` | DONE | `plan::tests::forced_keep_overrides_detected_silence`, `forced_cut_removes_speech`, `invert_yields_the_complement_of_kept_spans`, `parses_ranges_in_seconds_and_clock_time`, proptest `kept_and_inverted_spans_tile_the_timeline`; CLI `keep_and_cut_ranges_are_repeatable` |
 | 10 | Preview sparkline and edit list | DONE | `plan::tests::sparkline_reflects_speech_share`; `preview::tests::long_edit_lists_are_truncated` |
@@ -46,18 +46,22 @@ formula written out in the test (SMPTE drop-frame, frame-grid rationals).
    prebuilt binaries will be published starting with v0.1.0. Every
    `jumpcut` command in both READMEs was also run on generated media (all 45
    passed; the `--hw-encoder h264_nvenc` line was skipped because it needs
-   NVIDIA hardware).
+   NVIDIA hardware), and `cargo install --git … jumpcut --locked` was run
+   into a scratch root.
 6. **PARTIAL:** chapters are remapped and written through an ffmetadata
    input. A chapter that starts inside a cut moves to the next kept moment
    instead of being dropped (it then still marks the topic change); it is
    dropped only when nothing after it is kept, with a warning. Subtitle
    streams are not retimed: they are left out of the render and a warning
-   says how many were dropped. The plan's two test names were merged into one
-   test that covers both.
+   says how many were dropped; the test also checks that no chapter keeps
+   its stale source time.
 7. The progress line is drawn only when stderr is a terminal. It is fed by
    ffmpeg's `-progress pipe:2` output; the callback test covers both render
-   strategies. The terminal panel used for this work does not give the
-   process a console, so the line itself was not observed by eye.
+   strategies, and `render_progress_is_drawn_on_a_terminal` runs the binary
+   under `script(1)` on Linux CI and asserts `rendering: segment …/15
+   (100%)` on the pseudo-terminal (and nothing when stderr is piped). It was
+   not observed on Windows: the terminal panel used for this work did not
+   show it.
 8. **PARTIAL:** OTIO and xmeml are compared exactly (0 frames) at 29.97 DF
    and 25 fps, and FCPXML exactly at 25 fps. `otio-fcpx-xml-adapter` 1.0.0
    truncates frame rates to integers (`int(float(rate) / float(total))` in

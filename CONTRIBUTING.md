@@ -46,12 +46,13 @@ grows with the output length, not with the square of the span count.
 and 30 spans keeps exactly the planned frame count and uniform timestamps.
 
 Measured on the maintainer's Windows machine (ffmpeg 9.0.2), with a 10-minute
-1280x720 29.97 fps clip that yields 300 kept spans:
+1280x720 30 fps clip that yields 300 kept spans (generated as in the review:
+`testsrc2` video plus a tone that is on for 1.3 s of every 2 s):
 
 | Command | Wall time |
 | --- | --- |
 | `jumpcut long.mp4 -o long-cut.mp4` | 35.6 s |
-| `ffmpeg -i long.mp4 -c:v libx264 -crf 18 -c:a aac out.mp4` (no cuts) | 39.6 s |
+| `ffmpeg -i long.mp4 -c:v libx264 -crf 18 -c:a aac -b:a 192k base.mp4` (no cuts) | 39.6 s |
 
 The output held 13497 frames, the sum of the planned spans. Before the
 change, the review measured 16 min 38 s for the same kind of clip (against
