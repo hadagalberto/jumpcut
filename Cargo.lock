@@ -513,6 +513,7 @@ dependencies = [
  "clap",
  "jumpcut-core",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
