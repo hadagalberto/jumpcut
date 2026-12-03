@@ -51,7 +51,9 @@ pub use export::{
 pub use ffprobe::{
     AudioStream, ChapterInfo, MediaInfo, ProbeError, StartTimecode, VideoStream, probe_file,
 };
-pub use preview::{DEFAULT_SPARKLINE_WIDTH, preview, render_preview};
+pub use preview::{
+    DEFAULT_MAX_EDIT_LINES, DEFAULT_SPARKLINE_WIDTH, preview, render_preview, render_preview_with,
+};
 pub use rational::{FrameRate, Rational, RationalError};
 pub use render::{
     AudioTrackTags, DEFAULT_MAX_FILTER_SEGMENTS, MAX_PARALLEL_SEGMENTS, RenderError, RenderOptions,

@@ -7,7 +7,7 @@ threshold:-35.0 dBFS
 segments:  3 kept, 2 cut
 removed:   2.000 s (28.6%)
 output:    5.000 s
-loudness:  @@@@@@@@@.    @@@@@@@@@    .@@@@
+loudness:  @@@@@@@@@%    @@@@@@@@@    %@@@@
     0: keep     0.000 ..    2.000
     1: cut      2.000 ..    3.000
     2: keep     3.000 ..    5.000

@@ -11,12 +11,24 @@ use std::fmt::Write;
 /// Default width of the loudness sparkline.
 pub const DEFAULT_SPARKLINE_WIDTH: usize = 64;
 
+/// Edit lines shown by [`preview`] before the list is truncated.
+pub const DEFAULT_MAX_EDIT_LINES: usize = 20;
+
 /// Renders a human-readable preview of `analysis`.
 ///
 /// `width` is the sparkline width in characters; zero suppresses the loudness
 /// line while keeping the rest of the summary.
 #[must_use]
 pub fn render_preview(analysis: &Analysis, width: usize) -> String {
+    render_preview_with(analysis, width, None)
+}
+
+/// Renders a preview showing at most `max_edits` edit lines (all when `None`).
+///
+/// A truncated list ends with `… N more (use --verbose)`, so an hour-long file
+/// with thousands of edits does not flood the terminal.
+#[must_use]
+pub fn render_preview_with(analysis: &Analysis, width: usize, max_edits: Option<usize>) -> String {
     let source = analysis.plan.source_duration.to_f64();
     let removed = analysis.removed_duration().to_f64();
     let output = analysis.output_duration().to_f64();
@@ -46,7 +58,8 @@ pub fn render_preview(analysis: &Analysis, width: usize) -> String {
     if width > 0 {
         let _ = writeln!(out, "loudness:  {}", sparkline(&analysis.frames, width));
     }
-    for (index, edit) in analysis.plan.edits.iter().enumerate() {
+    let shown = max_edits.unwrap_or(usize::MAX);
+    for (index, edit) in analysis.plan.edits.iter().enumerate().take(shown) {
         let span = edit.span();
         let start = span.start.to_f64();
         let end = span.end.to_f64();
@@ -67,13 +80,22 @@ pub fn render_preview(analysis: &Analysis, width: usize) -> String {
             }
         }
     }
+    let hidden = analysis.plan.edits.len().saturating_sub(shown);
+    if hidden > 0 {
+        let _ = writeln!(out, "  \u{2026} {hidden} more (use --verbose)");
+    }
     out
 }
 
-/// Renders a preview with the default sparkline width.
+/// Renders a preview with the default sparkline width and at most
+/// [`DEFAULT_MAX_EDIT_LINES`] edit lines.
 #[must_use]
 pub fn preview(analysis: &Analysis) -> String {
-    render_preview(analysis, DEFAULT_SPARKLINE_WIDTH)
+    render_preview_with(
+        analysis,
+        DEFAULT_SPARKLINE_WIDTH,
+        Some(DEFAULT_MAX_EDIT_LINES),
+    )
 }
 
 #[cfg(test)]
@@ -142,6 +164,33 @@ mod tests {
         let loud = analysis(&[-3.0; 12]);
         assert!(render_preview(&quiet, 8).contains("loudness:          \n"));
         assert!(render_preview(&loud, 8).contains("loudness:  @@@@@@@@\n"));
+    }
+
+    #[test]
+    fn long_edit_lists_are_truncated() {
+        // 1800 cycles of 1 s speech + 1 s silence: 1800 keeps + 1800 cuts.
+        let mut levels = Vec::with_capacity(36_000);
+        for _ in 0..1_800 {
+            levels.extend(std::iter::repeat_n(-6.0, 10));
+            levels.extend(std::iter::repeat_n(-100.0, 10));
+        }
+        let analysis = analysis(&levels);
+        assert_eq!(analysis.plan.edits.len(), 3_600);
+        let text = preview(&analysis);
+        let edit_lines = text.lines().filter(|line| line.starts_with("  ")).count();
+        assert!(edit_lines <= 21, "{edit_lines} edit lines");
+        assert!(
+            text.ends_with("  \u{2026} 3580 more (use --verbose)\n"),
+            "{text}"
+        );
+        let verbose = render_preview_with(&analysis, DEFAULT_SPARKLINE_WIDTH, None);
+        assert_eq!(
+            verbose
+                .lines()
+                .filter(|line| line.starts_with("  "))
+                .count(),
+            3_600
+        );
     }
 
     #[test]

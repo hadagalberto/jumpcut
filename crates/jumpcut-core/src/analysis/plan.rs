@@ -565,8 +565,14 @@ const SPARKLINE_RAMP: &[u8] = b" .:-=+*#%@";
 
 /// Renders frame loudness as an ASCII sparkline of the requested width.
 ///
-/// RMS values from -60 dBFS to -3 dBFS map across the ramp; quieter frames
-/// render as a space and louder frames as `@`.
+/// Each character summarises a bucket of frames by its mean *power*,
+/// `10 * log10(mean(10^(dB / 10)))`, the level an RMS meter would show over
+/// the bucket. Averaging the dB values instead lets near-silent frames
+/// dominate: a bucket that is 65% speech at -9 dBFS and 35% digital silence
+/// would average to about -48 dBFS and look almost silent.
+///
+/// Levels from -60 dBFS to -3 dBFS map across the ramp; quieter buckets
+/// render as a space and louder ones as `@`.
 #[must_use]
 pub fn sparkline(frames: &[AudioFrame], width: usize) -> String {
     if width == 0 || frames.is_empty() {
@@ -580,11 +586,16 @@ pub fn sparkline(frames: &[AudioFrame], width: usize) -> String {
             .min(frames.len());
         #[allow(clippy::cast_precision_loss, reason = "bucket lengths are small")]
         let count = (to - from) as f64;
-        let average = frames[from..to]
+        let mean_power = frames[from..to]
             .iter()
-            .map(|frame| frame.rms_dbfs)
+            .map(|frame| 10_f64.powf(frame.rms_dbfs / 10.0))
             .sum::<f64>()
             / count;
+        let average = if mean_power > 0.0 {
+            10.0 * mean_power.log10()
+        } else {
+            super::DBFS_FLOOR
+        };
         let normalized = ((average + 60.0) / 57.0).clamp(0.0, 1.0);
         #[allow(
             clippy::cast_possible_truncation,
@@ -781,6 +792,31 @@ mod tests {
         assert_eq!(sparkline(&[quiet; 4], 4), "    ");
         assert_eq!(sparkline(&[loud; 4], 4), "@@@@");
         assert!(sparkline(&[], 4).is_empty());
+    }
+
+    #[test]
+    fn sparkline_reflects_speech_share() {
+        // Improvement item 10: 65% of frames at -9 dBFS and 35% at -120 dBFS.
+        // Mean power = 0.65 * 10^(-0.9) + 0.35 * 10^(-12) = 0.08185, i.e.
+        // -10.87 dBFS, which maps to (60 - 10.87) / 57 * 9 = 7.76 -> ramp
+        // index 8 ('%'). The old arithmetic dB mean (-47.85 dBFS) gave ':'.
+        let frame = |rms: f64| AudioFrame {
+            index: 0,
+            start: Rational::ZERO,
+            duration: Rational::new(1, 100).unwrap(),
+            window_duration: Rational::new(3, 100).unwrap(),
+            rms_dbfs: rms,
+            peak_dbfs: rms,
+        };
+        let mut frames = Vec::new();
+        for _ in 0..640 {
+            frames.extend(std::iter::repeat_n(frame(-9.0), 13));
+            frames.extend(std::iter::repeat_n(frame(-120.0), 7));
+        }
+        let line = sparkline(&frames, 64);
+        assert_eq!(line.len(), 64);
+        assert!(!line.contains('.'), "{line}");
+        assert!(line.chars().all(|character| character == '%'), "{line}");
     }
 
     #[test]
