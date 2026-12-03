@@ -9,37 +9,45 @@ Licenciado sob a [Licença MIT](LICENSE). Por Hadagalberto Junior.
 
 ## Status
 
-Os cinco marcos estão implementados: base de tempo exata, análise de silêncio
-em stream, renderização com ffmpeg e seis exportadores de timeline,
-documentação com benchmarks criterion e uma passada de correções que deriva os
-metadados de vídeo de FCPXML/Premiere/OTIO do arquivo de origem e torna a CI
-cross-platform. O build é verificado com `cargo fmt --check`,
-`cargo clippy --workspace --all-targets -- -D warnings` e
-`cargo test --workspace --release` em Linux, Windows e macOS.
+Já pode ser usado a partir do código-fonte; ainda sem release. A análise de
+silêncio, a renderização com precisão de frame (todas as faixas de áudio
+preservadas, capítulos reposicionados conforme o corte) e os seis exportadores
+de timeline (FCPXML, xmeml do Premiere, EDL, OTIO, concat, JSON) são testados
+em Linux, Windows e macOS. Na CI, as exportações para NLE também são lidas de
+volta pelos adaptadores oficiais do OpenTimelineIO. Veja o
+[CHANGELOG.md](CHANGELOG.md).
 
 ## Instalação
 
 ### Binário pronto
 
-Releases com versão publicam arquivos para Linux (`x86_64-unknown-linux-gnu`),
-Windows (`x86_64-pc-windows-msvc`) e macOS (`x86_64-apple-darwin` e
-`aarch64-apple-darwin`) na
-[página de releases](https://github.com/hadagalberto/jumpcut/releases).
-Baixe o arquivo da sua plataforma, extraia e coloque o executável `jumpcut` no
-seu `PATH`. Verifique com:
-
-```sh
-jumpcut --version
-```
+Binários prontos serão publicados a partir da v0.1.0: arquivos para Linux
+(`x86_64-unknown-linux-gnu`), Windows (`x86_64-pc-windows-msvc`) e macOS
+(`x86_64-apple-darwin` e `aarch64-apple-darwin`), com um arquivo `SHA256SUMS`,
+na [página de releases](https://github.com/hadagalberto/jumpcut/releases).
+Ainda não há release, então por enquanto instale a partir do código-fonte. Os
+crates também ainda não estão no crates.io.
 
 ### A partir do código-fonte
 
 Requer toolchain Rust **1.85 ou superior** (o workspace usa edition 2024):
 
 ```sh
+cargo install --git https://github.com/hadagalberto/jumpcut jumpcut --locked
+```
+
+ou a partir de um clone:
+
+```sh
 git clone https://github.com/hadagalberto/jumpcut.git
 cd jumpcut
 cargo install --path crates/jumpcut --locked
+```
+
+Verifique com:
+
+```sh
+jumpcut --version
 ```
 
 Ou gere um único binário otimizado sem instalar:
@@ -121,9 +129,9 @@ Para conteúdo falado, um limiar absoluto com margens assimétricas preserva
 pausas naturais sem soar cortado:
 
 ```sh
-jumpcut episodio.wav --threshold=-35dB --min-silence 0.6s \
+jumpcut episodio.wav --threshold -35dB --min-silence 0.6s \
   --margin 0.15s,0.30s --preview
-jumpcut episodio.wav -o episodio-corte.wav --threshold=-35dB --min-silence 0.6s \
+jumpcut episodio.wav -o episodio-corte.wav --threshold -35dB --min-silence 0.6s \
   --margin 0.15s,0.30s
 ```
 
@@ -139,6 +147,38 @@ jumpcut podcast.m4a -o podcast-corte.m4a --combine-streams --auto --min-silence 
 
 Use `--audio-stream 1` para analisar um fluxo de áudio específico.
 
+A renderização preserva todos os fluxos de áudio, com idioma e título,
+cortados nos mesmos pontos. Contêineres que comportam um único fluxo de áudio
+(`.wav`, `.mp3`, `.flac`, `.aac`) recebem uma mixagem de todos os fluxos, e o
+jumpcut avisa sobre isso. Os capítulos são reposicionados; um capítulo que
+começa dentro de um trecho removido passa para o próximo momento mantido.
+Legendas ainda não são reajustadas, então ficam fora da renderização, com um
+aviso.
+
+### Manter, cortar e revisar manualmente
+
+A detecção nem sempre acerta. Force um trecho a ficar ou a sair com `--keep`
+e `--cut` (repetíveis; `INÍCIO-FIM` em segundos ou `[HH:]MM:SS[.fff]`). Um
+trecho mantido à força é sempre mantido por inteiro, mesmo mais curto que
+`--min-clip`; um trecho cortado à força é sempre removido.
+
+```sh
+# Mantém uma frase baixa que a detecção removeu e corta um início em falso.
+jumpcut palestra.mp4 -o palestra-corte.mp4 --auto --keep 12:04-12:09.5 --cut 0-4.2s
+
+# Revise o que seria removido: renderiza só o material cortado.
+jumpcut palestra.mp4 -o palestra-removido.mp4 --auto --invert
+```
+
+`--invert` funciona com `--preview`, `--export` e renderização, e não pode ser
+combinado com `--silent-speed`.
+
+### Progresso
+
+Durante a renderização, quando o stderr é um terminal, o jumpcut mostra
+`rendering: segment 12/48 ( 25%)`. Previews longos listam as 20 primeiras
+edições; use `--verbose` para listar todas.
+
 ### DaVinci Resolve
 
 ```sh
@@ -149,6 +189,12 @@ No Resolve, escolha **Arquivo → Importar → Timeline…** (ou arraste o `.fcp
 para a timeline). O XML usa FCPXML 1.10 com um spine de `asset-clip`s e durações
 racionais exatas `N/Ds`. Mantenha a mídia original no mesmo caminho — a timeline
 a referencia por URL `file://` absoluta.
+
+Todas as exportações de timeline usam o timecode inicial da própria mídia
+quando o ffprobe o informa (arquivos de câmera costumam começar em
+`01:00:00:00`), então os clipes religam nos frames certos. Toda fronteira fica
+na grade de frames, inclusive o fim da mídia. Entradas só de áudio são
+exportadas a 30 fps, salvo indicação de `--fps`.
 
 ### Adobe Premiere Pro
 
@@ -207,7 +253,7 @@ segmentos, o tempo/percentual removido e um sparkline de loudness.
 
 | Opção | Padrão | O que faz / quando alterar |
 | --- | --- | --- |
-| `--threshold=-35dB` | `-35 dBFS` | Nível absoluto de silêncio. Bom para gravações consistentes. Valores negativos exigem o sinal `=` para que o clap não leia `-` como flag. |
+| `--threshold -35dB` | `-35 dBFS` | Nível absoluto de silêncio. Bom para gravações consistentes. |
 | `--auto` | desligado | Limiar adaptativo: piso de ruído = percentil 10 do loudness, fala = percentil 90, limiar no ponto médio em dB (documentado em `analysis::threshold`). Use em salas variáveis ou áudio ao vivo. |
 | `--hysteresis 3` | `3 dB` | Níveis separados de entrada/saída. Aumente se os cortes oscilam perto do limiar; reduza para captar silêncios limítrofes. |
 | `--min-silence 0.5s` | `0,5 s` | Ignora silêncios mais curtos que isso (respirações, intervalos musicais). Aumente em podcasts, reduza em fala rápida. |
@@ -218,6 +264,10 @@ segmentos, o tempo/percentual removido e um sparkline de loudness.
 | `--fps 30000/1001` | do ffprobe | Ajusta fronteiras exatamente à grade de frames. Raramente necessário — a taxa da fonte é detectada automaticamente. |
 | `--copy` | desligado | Copia os codecs originais. Rápido, mas os cortes encaixam em keyframes; o jumpcut avisa sobre a imprecisão. |
 | `--hw-encoder NOME` | `libx264` | Passa um nome de encoder ao ffmpeg (ex.: `h264_nvenc`, `h264_qsv`). |
+| `--keep 1:00-1:30` | nenhum | Sempre mantém este trecho; repetível. |
+| `--cut 0-4.2s` | nenhum | Sempre remove este trecho; repetível. |
+| `--invert` | desligado | Mantém só o que seria removido, para revisar os cortes. |
+| `--verbose` | desligado | Lista todas as edições no preview em vez das 20 primeiras. |
 
 Outros utilitários da CLI:
 
