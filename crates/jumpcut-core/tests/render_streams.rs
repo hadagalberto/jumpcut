@@ -42,16 +42,13 @@ fn chapters(path: &Path) -> Vec<(f64, f64, String)> {
     .collect()
 }
 
-#[test]
-fn chapters_are_remapped_through_the_plan_and_subtitles_are_reported() {
-    if !common::tools_available("chapters_are_remapped_through_the_plan") {
-        return;
-    }
-    let directory = tempfile::tempdir().unwrap();
-    let metadata = directory.path().join("chapters.txt");
-    let subtitles = directory.path().join("subs.srt");
-    let input = directory.path().join("chaptered.mkv");
-    let output = directory.path().join("chaptered-cut.mkv");
+/// Builds the chaptered, subtitled fixture in `directory` and renders it with
+/// a forced cut of [2 s, 5 s). Returns the output path and the outcome.
+fn render_fixture(directory: &Path) -> (std::path::PathBuf, jumpcut_core::RenderOutcome) {
+    let metadata = directory.join("chapters.txt");
+    let subtitles = directory.join("subs.srt");
+    let input = directory.join("chaptered.mkv");
+    let output = directory.join("chaptered-cut.mkv");
     // Chapters at 0 s, 3 s (inside the cut) and 6 s, in milliseconds.
     write(
         &metadata,
@@ -117,6 +114,16 @@ fn chapters_are_remapped_through_the_plan_and_subtitles_are_reported() {
     )
     .unwrap();
     let outcome = render(&input, &output, &analysis, &RenderOptions::default()).unwrap();
+    (output, outcome)
+}
+
+#[test]
+fn chapters_are_remapped_through_the_plan() {
+    if !common::tools_available("chapters_are_remapped_through_the_plan") {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let (output, _) = render_fixture(directory.path());
 
     // Kept: [0, 2) and [5, 10), so source t >= 5 maps to t - 3 and the
     // output lasts 7 s. "Aside" starts inside the cut and moves to the next
@@ -136,9 +143,17 @@ fn chapters_are_remapped_through_the_plan_and_subtitles_are_reported() {
             "{title} ends at {end}: {found:?}"
         );
     }
+}
 
-    // Subtitle cues are not retimed: the stream is dropped and the render
-    // says so.
+#[test]
+fn subtitle_cues_are_retimed_or_warned() {
+    if !common::tools_available("subtitle_cues_are_retimed_or_warned") {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let (output, outcome) = render_fixture(directory.path());
+    // Subtitle cues are not retimed yet: the stream is dropped, the render
+    // says so, and no chapter is left at its stale source time.
     assert!(
         !common::stream_types(&output)
             .iter()
@@ -153,4 +168,22 @@ fn chapters_are_remapped_through_the_plan_and_subtitles_are_reported() {
         "{:?}",
         outcome.warnings
     );
+    // Stale chapters would keep their source times: "Aside" at 3 s, "Main"
+    // at 6 s and the last end at 10 s, past the 7 s output.
+    let length = common::duration(&output);
+    for (start, end, title) in chapters(&output) {
+        let source = match title.as_str() {
+            "Aside" => 3.0,
+            "Main" => 6.0,
+            _ => continue,
+        };
+        assert!(
+            (start - source).abs() > 0.5,
+            "{title} kept its source time {start}"
+        );
+        assert!(
+            end <= length + 0.05,
+            "{title} ends at {end}, after the output ({length})"
+        );
+    }
 }
