@@ -1,14 +1,21 @@
 name: Release
 
-# Defined for future milestones. Publishing is never performed from local
-# development; this workflow only runs on explicit version tags or by hand.
+# Builds the four release archives and SHA256SUMS. Nothing is published
+# automatically: a tag push or a manual run without `publish` is a dry run
+# that only uploads workflow artifacts. Creating the GitHub release needs a
+# manual run from a v* tag with `publish` set (see CONTRIBUTING.md).
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      publish:
+        description: "Create the GitHub release (only honoured on a v* tag)"
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -75,11 +82,41 @@ jobs:
           name: jumpcut-${{ matrix.target }}
           path: jumpcut-${{ matrix.target }}.${{ matrix.archive }}
 
+  checksums:
+    name: checksums
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Write SHA256SUMS
+        working-directory: artifacts
+        run: |
+          sha256sum jumpcut-* > SHA256SUMS
+          cat SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" -eq 4
+
+      - name: Upload SHA256SUMS
+        uses: actions/upload-artifact@v4
+        with:
+          name: SHA256SUMS
+          path: artifacts/SHA256SUMS
+
   publish:
     name: publish release
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, checksums]
+    # Manual, explicit and tagged only: never on push, never off-tag.
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      inputs.publish &&
+      startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download artifacts
         uses: actions/download-artifact@v4
