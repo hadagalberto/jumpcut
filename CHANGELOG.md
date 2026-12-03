@@ -6,6 +6,54 @@ semantic versioning.
 
 ## [Unreleased]
 
+### Improvements (2026-12 review)
+
+See [docs/IMPROVEMENTS-2026-12.md](docs/IMPROVEMENTS-2026-12.md) for the item
+list, statuses and tests.
+
+#### Fixed
+
+- Rendering keeps every audio stream (with language and title tags) instead
+  of only the first, so the README's two-microphone podcast recipe no longer
+  loses the guest. Single-stream containers (`.wav`, `.mp3`, `.flac`, `.aac`)
+  receive a mix of all streams, with a warning.
+- Timeline exports honour the media's start timecode: EDL source columns,
+  FCPXML asset and clip starts, xmeml `<timecode>` and OTIO media ranges.
+  Drop-frame follows the source timecode.
+- NLE timelines end on the frame grid: the plan is tiled to the source
+  duration floored to whole frames, and audio-only exports snap to 30 fps.
+- Long renders are no longer quadratic: each concat segment is encoded from
+  an input-side seek, up to four at a time. A 10-minute 720p clip with 300
+  kept spans now renders in about 36 s (a plain re-encode takes about 40 s
+  on the same machine).
+- Chapters are moved through the edit instead of being copied with stale
+  times.
+- `jumpcut analyze x --json | head` exits quietly instead of panicking.
+- `--threshold -30dB` works without `=`.
+- Video-only input reports "input has no audio stream; nothing to analyse"
+  instead of ffmpeg's stream-map error, and `--audio-stream N` past the last
+  stream is rejected clearly.
+- The preview sparkline averages loudness in the power domain, so mostly
+  spoken buckets no longer look silent.
+- README commands that did not parse (`jumpcut input.mp4 --auto --json`) now
+  work, and the README no longer claims releases that do not exist.
+
+#### Added
+
+- `--keep RANGE` and `--cut RANGE` (repeatable) and `--invert` to review the
+  removed material.
+- Top-level `--json` / `--compact`, matching `jumpcut analyze`.
+- Render progress (`segment i/N`, percentage) on stderr when it is a
+  terminal; `--verbose` lists every edit in the preview (20 by default).
+- A warning when subtitle streams are dropped (they are not retimed yet).
+- CI: an `nle-oracle` job that reads the OTIO, xmeml and FCPXML exports with
+  the official OpenTimelineIO adapters and checks the vendored FCPXML DTD
+  against upstream; an MSRV (1.85) job; a static, cached ffmpeg on Linux.
+- Release workflow dry runs (`workflow_dispatch`) with `SHA256SUMS`;
+  publishing needs a manual run from a `v*` tag.
+- `rust-version`, keywords, categories and readme metadata; workspace-wide
+  `clippy::pedantic`.
+
 ### Fixed (milestone 5 — maintainer fix pass)
 
 - FCPXML now derives width, height, frame-rate-specific format name and colour
