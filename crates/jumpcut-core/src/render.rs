@@ -1543,6 +1543,40 @@ mod tests {
         assert!(copy_args.contains(&list.to_string_lossy().into_owned()));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn native_render_arguments_preserve_non_utf8_path_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+
+        // Unix argv preserves these bytes even on systems whose default
+        // filesystem requires UTF-8. No files are needed to test the arguments.
+        let input_bytes = b"/media/tone-\xff.wav";
+        let output_bytes = b"/media/cut-\xfe.wav";
+        let input = Path::new(OsStr::from_bytes(input_bytes));
+        let output = Path::new(OsStr::from_bytes(output_bytes));
+        let segment = RenderSegment {
+            start: Rational::ZERO,
+            end: Rational::ONE,
+            speed: None,
+        };
+        let plan = RenderPlan {
+            segments: vec![segment],
+            strategy: RenderStrategy::FilterScript,
+        };
+        let options = RenderOptions {
+            has_video: false,
+            ..RenderOptions::default()
+        };
+        for args in [
+            native_ffmpeg_args(&plan, input, output, &options, None, None),
+            native_segment_args(&segment, input, output, &options),
+        ] {
+            let input_arg = args.windows(2).find(|pair| pair[0] == "-i").unwrap();
+            assert_eq!(input_arg[1].as_bytes(), input_bytes);
+            assert_eq!(args.last().unwrap().as_bytes(), output_bytes);
+        }
+    }
+
     #[test]
     fn audio_codec_follows_the_output_container() {
         // Container codec support (ffmpeg muxer defaults): WAV carries PCM,

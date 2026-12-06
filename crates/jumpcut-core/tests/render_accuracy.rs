@@ -54,10 +54,10 @@ fn default_webm_render_uses_compatible_video_and_audio_codecs() {
     assert_eq!(common::video_frame_count(&output), 10);
 }
 
-#[cfg(unix)]
 #[test]
 fn renderer_opens_the_exact_native_source_path() {
     use std::ffi::OsStr;
+    #[cfg(target_os = "linux")]
     use std::os::unix::ffi::OsStrExt;
 
     let directory = tempfile::tempdir().unwrap();
@@ -66,22 +66,35 @@ fn renderer_opens_the_exact_native_source_path() {
         "-f",
         "lavfi",
         "-i",
-        "sine=frequency=500:duration=1",
+        "aevalsrc=0.25*sin(2*PI*500*t):d=1",
         wav.to_str().unwrap(),
     ]);
-    let input = directory.path().join(OsStr::from_bytes(b"tone-\xff.wav"));
-    std::fs::rename(wav, &input).unwrap();
-    let output = directory.path().join("cut.wav");
-    let analysis = analyze_file(
-        &input,
-        StreamSelection::Single(0),
-        DecodeOptions::default(),
-        AnalysisConfig::default(),
-    )
-    .unwrap();
-    render(&input, &output, &analysis, &RenderOptions::default()).unwrap();
-    // The one-second 1/8-amplitude sine fixture is around -21 dBFS RMS.
-    assert!(common::mean_volume(&output, 0, 0.2, 0.5) > -25.0);
+    let assert_tone_renders = |name: &OsStr| {
+        let input = directory.path().join(name);
+        std::fs::copy(&wav, &input).unwrap();
+        let output = input.with_extension("cut.wav");
+        let analysis = analyze_file(
+            &input,
+            StreamSelection::Single(0),
+            DecodeOptions::default(),
+            AnalysisConfig::default(),
+        )
+        .unwrap();
+        render(&input, &output, &analysis, &RenderOptions::default()).unwrap();
+        // A quarter-amplitude sine has RMS 0.25/sqrt(2), or -15.05 dBFS.
+        let volume = common::mean_volume(&output, 0, 0.2, 0.5);
+        assert!(
+            (-16.0..=-14.0).contains(&volume),
+            "{input:?}: {volume} dBFS"
+        );
+    };
+    assert_tone_renders(OsStr::new("-tone cafe\u{301} '音'.wav"));
+
+    // APFS requires valid UTF-8 when creating a file. The Linux CI
+    // filesystem can also exercise a filename with arbitrary bytes.
+    // https://developer.apple.com/library/archive/documentation/FileManagement/Conceptual/APFS_Guide/FAQ/FAQ.html
+    #[cfg(target_os = "linux")]
+    assert_tone_renders(OsStr::from_bytes(b"tone-\xff.wav"));
 }
 
 #[test]

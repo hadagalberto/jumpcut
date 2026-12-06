@@ -82,6 +82,7 @@ PAL and NTSC JSON, EDL and concat checks passed offline.
 | JC-24 | Medium | `render.rs`, `analysis/plan.rs` | Chapter remapping rescanned the full edit list for each chapter. An unrepresentable cue could panic the render. | Map sorted chapters in one pass and omit a cue whose exact record time cannot fit. | `unrepresentable_chapter_boundary_does_not_panic_or_shift_other_chapters`, existing chapter boundary tests |
 | JC-25 | Medium | `render.rs` | The default H.264 encoder failed when writing video to WebM. | Select VP9 with the existing CRF setting for WebM and preserve explicit encoder selection. | `default_webm_render_uses_compatible_video_and_audio_codecs` |
 | JC-26 | Low | `Cargo.lock` | RustSec reported that `pin-project-lite` 0.2.18 was yanked. | Update the locked dependency to 0.2.19. | `cargo audit --deny warnings` |
+| JC-27 | Medium | `tests/render_accuracy.rs`, `render.rs` tests | The native-path fixture tried to create a filename with invalid UTF-8 on macOS. APFS rejected it before the renderer ran. | Render a valid Unicode filename on all CI platforms, retain the raw-byte fixture on Linux, and check that both Unix render argument builders preserve non-UTF-8 bytes in memory. | `renderer_opens_the_exact_native_source_path`, `native_render_arguments_preserve_non_utf8_path_bytes` |
 
 ### Suspected but unconfirmed
 
@@ -115,3 +116,9 @@ warnings denied, Rust 1.85 compatibility check and pinned DTD checksum passed.
 The opt-in two-hour timing assertion and all five Criterion test cases passed.
 RustSec 0.23.0 found no vulnerabilities or warnings in 125 locked dependencies
 using advisory database revision `7720381ba`.
+
+After correcting the native-path fixture, all 220 tests passed on Windows
+in debug and release. The workspace build, all-target type check, formatting,
+Clippy, Rust 1.85 check, cached RustSec scan, pinned DTD checksum and
+OpenTimelineIO adapter checks for both fixtures also passed. The GitHub
+Actions rerun will verify the Unix-specific cases.
