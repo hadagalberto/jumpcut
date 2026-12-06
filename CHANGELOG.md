@@ -6,6 +6,22 @@ semantic versioning.
 
 ## [Unreleased]
 
+### Correctness and security
+
+- Keep delayed and short audio tracks aligned when rendering seeked
+  segments, preserve native source filenames on Unix, and use VP9 for WebM
+  when no video encoder is specified.
+- Support measurement windows shorter than the hop. File analysis combines
+  tracks in chunks, and invalid or unrepresentable edit timings return an
+  analysis error.
+- Project source timecodes and clip boundaries onto the NLE export frame
+  grid, including when the source and export rates differ.
+- Use native Windows executables for FFmpeg and ffprobe. Replace the yanked
+  `pin-project-lite` lockfile entry.
+- `PcmDecoder::read_all` and `decode_all` return
+  `DecodeError::ChunkTooLarge` above 64 Mi samples (256 MiB of PCM).
+  The streaming decoder supports recordings beyond this limit.
+
 ### Fixed in the independent audit
 
 - Apply asymmetric margins on the documented sides of speech, join kept

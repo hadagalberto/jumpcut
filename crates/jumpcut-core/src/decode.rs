@@ -15,6 +15,8 @@ use thiserror::Error;
 use crate::process::{DIAGNOSTIC_LIMIT, Deadline, MEDIA_TIMEOUT, drain};
 use crate::tool;
 
+const MAX_COLLECTED_SAMPLES: usize = 64 * 1024 * 1024;
+
 /// Decoding parameters for [`PcmDecoder`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DecodeOptions {
@@ -82,8 +84,9 @@ pub enum DecodeError {
     /// The decoder was already consumed by `finish`.
     #[error("PCM decoder has already been finished")]
     AlreadyFinished,
-    /// A chunk size overflowed the byte count.
-    #[error("requested PCM chunk size is too large")]
+    /// A chunk size overflowed the byte count or a whole-file read exceeded
+    /// its memory limit.
+    #[error("PCM sample count is too large for a single allocation; read in chunks")]
     ChunkTooLarge,
 }
 
@@ -129,9 +132,10 @@ impl PcmDecoder {
         if !input.is_file() {
             return Err(DecodeError::InputNotFound(input.to_path_buf()));
         }
-        let executable = tool::find(&tool_name).ok_or_else(|| DecodeError::ToolMissing {
-            tool: tool_name.clone(),
-        })?;
+        let executable =
+            tool::find_media_tool(&tool_name).ok_or_else(|| DecodeError::ToolMissing {
+                tool: tool_name.clone(),
+            })?;
 
         let map = options.map_argument();
         let channels = options.channels.to_string();
@@ -264,7 +268,10 @@ impl PcmDecoder {
         byte_buffer.resize(capacity, 0);
         let mut filled = 0;
         while filled < capacity {
-            let read = reader.read(&mut byte_buffer[filled..])?;
+            let read = match reader.read(&mut byte_buffer[filled..]) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                result => result?,
+            };
             if read == 0 {
                 break;
             }
@@ -321,13 +328,22 @@ impl PcmDecoder {
     /// # Errors
     ///
     /// Propagates any [`DecodeError`] from reading or from the child process.
-    pub fn read_all(mut self) -> Result<Vec<f32>, DecodeError> {
+    /// Returns [`DecodeError::ChunkTooLarge`] above 64 Mi samples (256 MiB of
+    /// PCM). Use [`Self::read_chunk_into`] for longer inputs.
+    pub fn read_all(self) -> Result<Vec<f32>, DecodeError> {
+        self.read_all_with_limit(MAX_COLLECTED_SAMPLES)
+    }
+
+    fn read_all_with_limit(mut self, limit: usize) -> Result<Vec<f32>, DecodeError> {
         let mut samples = Vec::new();
         let mut chunk = Vec::new();
         loop {
             self.read_chunk_into(8_192, &mut chunk)?;
             if chunk.is_empty() {
                 break;
+            }
+            if chunk.len() > limit - samples.len() {
+                return Err(DecodeError::ChunkTooLarge);
             }
             samples.extend_from_slice(&chunk);
         }
@@ -358,6 +374,20 @@ pub fn decode_all(input: &Path, options: DecodeOptions) -> Result<Vec<f32>, Deco
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whole_file_decode_enforces_its_sample_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let wav = make_wav(directory.path(), 0.1);
+        let open = || PcmDecoder::spawn(&wav, DecodeOptions::default()).unwrap();
+        // 0.1 s at 16 kHz yields 1,600 samples. The exact cap succeeds,
+        // and a cap one sample smaller returns an error, never partial PCM.
+        assert_eq!(open().read_all_with_limit(1_600).unwrap().len(), 1_600);
+        assert!(matches!(
+            open().read_all_with_limit(1_599),
+            Err(DecodeError::ChunkTooLarge)
+        ));
+    }
 
     fn ffmpeg_available() -> bool {
         tool::is_available("ffmpeg") && tool::is_available("ffprobe")

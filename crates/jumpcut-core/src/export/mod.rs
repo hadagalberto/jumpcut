@@ -237,8 +237,17 @@ impl<'a> ExportContext<'a> {
     }
 
     /// All retained clips with their source and record positions.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the edit durations or record positions cannot be
+    /// represented as rational numbers.
     #[must_use]
     pub fn clips(&self) -> Vec<TimelineClip> {
+        self.checked_clips().expect("clip timing overflow")
+    }
+
+    fn checked_clips(&self) -> Option<Vec<TimelineClip>> {
         let mut cursor = Rational::ZERO;
         let mut clips = Vec::new();
         for (index, edit) in self
@@ -254,43 +263,59 @@ impl<'a> ExportContext<'a> {
                 crate::analysis::Edit::SpeedUp { speed, .. } => Some(*speed),
                 _ => None,
             };
+            let duration = span.end.checked_sub(span.start)?;
             let played = match speed {
-                Some(speed) => span.duration() / speed_ratio(speed),
-                None => span.duration(),
+                Some(speed) => duration.checked_div(speed_ratio(speed))?,
+                None => duration,
             };
+            let end = cursor.checked_add(played)?;
             clips.push(TimelineClip {
                 index,
                 source_start: span.start,
                 source_end: span.end,
                 record_start: cursor,
-                record_end: cursor + played,
+                record_end: end,
                 speed,
             });
-            cursor += played;
+            cursor = end;
         }
-        clips
+        Some(clips)
     }
 
     /// Project the exact edit durations onto an NLE record frame grid.
     /// Carry rounding in the cumulative cursor and retain at least one
     /// frame for each nonempty sped-up source span.
-    fn nle_clips(&self) -> Vec<TimelineClip> {
-        let mut clips = self.clips();
-        let mut cursor = Rational::ZERO;
+    fn nle_clips(&self) -> Result<Vec<TimelineClip>, ExportError> {
+        let mut clips = self.checked_clips().ok_or_else(invalid_timeline)?;
+        let source_limit = self.nle_end_frames()?;
+        let mut cursor = 0_u64;
         for clip in &mut clips {
+            let source_start = self.checked_frames(clip.source_start)?.min(source_limit);
+            let source_end = self.checked_frames(clip.source_end)?.min(source_limit);
+            let source_length = source_end
+                .checked_sub(source_start)
+                .ok_or_else(invalid_timeline)?;
+            clip.source_start = self.frame_time(source_start)?;
+            clip.source_end = self.frame_time(source_end)?;
+            if source_length == 0 {
+                continue;
+            }
             let duration = if clip.speed.is_some() {
-                (clip.record_end.snapped_to_frame(self.frame_rate) - cursor).clamp(
-                    self.frame_duration(),
-                    clip.source_duration().max(self.frame_duration()),
-                )
+                self.checked_frames(clip.record_end)?
+                    .saturating_sub(cursor)
+                    .clamp(1, source_length)
             } else {
-                clip.record_duration()
+                source_length
             };
-            clip.record_start = cursor;
-            cursor += duration;
-            clip.record_end = cursor;
+            clip.record_start = self.frame_time(cursor)?;
+            cursor = cursor.checked_add(duration).ok_or_else(invalid_timeline)?;
+            clip.record_end = self.frame_time(cursor)?;
         }
-        clips
+        clips.retain(|clip| clip.source_start < clip.source_end);
+        for (index, clip) in clips.iter_mut().enumerate() {
+            clip.index = index;
+        }
+        Ok(clips)
     }
 
     /// File name of the referenced media, or `input` when unavailable.
@@ -324,7 +349,42 @@ impl<'a> ExportContext<'a> {
     /// Formats an exact duration as a frame count at the export frame rate.
     #[must_use]
     pub fn frames(&self, seconds: Rational) -> u64 {
-        u64::try_from(seconds.frame_count(self.frame_rate)).unwrap_or(0)
+        self.checked_frames(seconds).unwrap_or(0)
+    }
+
+    fn checked_frames(&self, seconds: Rational) -> Result<u64, ExportError> {
+        let frames = seconds
+            .checked_scaled_round(self.frame_rate.as_rational())
+            .and_then(|frames| u64::try_from(frames).ok())
+            .ok_or_else(invalid_timeline)?;
+        Ok(frames)
+    }
+
+    fn frame_time(&self, frames: u64) -> Result<Rational, ExportError> {
+        Rational::new(i128::from(frames), 1)
+            .ok()
+            .and_then(|frames| frames.checked_div(self.frame_rate.as_rational()))
+            .ok_or_else(invalid_timeline)
+    }
+
+    fn nle_end_frames(&self) -> Result<u64, ExportError> {
+        self.analysis
+            .plan
+            .timeline_end
+            .checked_mul(self.frame_rate.as_rational())
+            .and_then(|count| u64::try_from(count.floor()).ok())
+            .ok_or_else(invalid_timeline)
+    }
+
+    fn nle_source_offset(&self) -> Result<Rational, ExportError> {
+        let Some(tc) = self.source_timecode.as_ref() else {
+            return Ok(Rational::ZERO);
+        };
+        let offset = Rational::new(i128::from(tc.frames), 1)
+            .ok()
+            .and_then(|count| count.checked_div(tc.frame_rate.as_rational()))
+            .ok_or_else(invalid_timeline)?;
+        self.frame_time(self.checked_frames(offset)?)
     }
 
     /// Duration of one frame as rational seconds (`1001/30000s` for 29.97).
@@ -332,6 +392,10 @@ impl<'a> ExportContext<'a> {
     pub fn frame_duration(&self) -> Rational {
         Rational::ONE / self.frame_rate.as_rational()
     }
+}
+
+fn invalid_timeline() -> ExportError {
+    TimecodeError::InvalidComponent("unrepresentable export timeline boundary".to_owned()).into()
 }
 
 fn speed_ratio(speed: f64) -> Rational {
@@ -445,12 +509,9 @@ pub(crate) fn checked_concat_path(path: &Path) -> Option<String> {
 /// Formats a duration with the precision ffmpeg's concat demuxer accepts.
 #[must_use]
 pub fn concat_seconds(seconds: Rational) -> String {
-    let Some(micros) = seconds.checked_mul(Rational::from(1_000_000)) else {
-        return format!("{:.6}", seconds.to_f64());
-    };
-    let micros = micros.round().unsigned_abs();
+    let (whole, micros) = seconds.rounded_decimal_parts(1_000_000);
     let sign = if seconds.is_negative() { "-" } else { "" };
-    format!("{sign}{}.{:06}", micros / 1_000_000, micros % 1_000_000)
+    format!("{sign}{whole}.{micros:06}")
 }
 
 /// Prefix used by generated EDL titles and timeline names.
@@ -482,6 +543,20 @@ mod tests {
         AnalysisConfig, Dbfs, DetectionThresholds, FrameConfig, Margins, ThresholdSelection,
     };
     use crate::rational::FrameRate;
+
+    #[test]
+    fn concat_rounds_large_seconds_without_float_conversion() {
+        // 10^33 cannot be scaled by one million inside i128. The exact
+        // integer is still representable in ffconcat's text notation.
+        let value = Rational::new(10_i128.pow(33) + 1, 1).unwrap();
+        assert_eq!(
+            concat_seconds(value),
+            "1000000000000000000000000000000001.000000"
+        );
+        // 0.9999995 rounds to one second, including the carry for negatives.
+        let half_micro = Rational::new(-1_999_999, 2_000_000).unwrap();
+        assert_eq!(concat_seconds(half_micro), "-1.000000");
+    }
 
     #[test]
     fn every_export_rejects_drop_frame_on_pal() {

@@ -283,6 +283,11 @@ fn analyze_owned_frames(
     sample_rate: u32,
 ) -> Result<Analysis, AnalysisError> {
     config.validate()?;
+    if source_duration.is_negative() || sample_rate == 0 {
+        return Err(AnalysisError::InvalidConfig(
+            "source duration must be non-negative and sample rate must be positive".to_owned(),
+        ));
+    }
     if let Some(rate) = config.frame_rate {
         let frame_count = source_duration.checked_mul(rate.as_rational());
         if frame_count.is_none_or(|count| count.floor() > i128::from(u64::MAX)) {
@@ -292,8 +297,11 @@ fn analyze_owned_frames(
         }
     }
     let thresholds = resolve_thresholds(config.threshold, &frames, config.hysteresis_db);
-    let silences = detect_silences(&frames, thresholds);
-    let plan = build_plan(&silences, config, source_duration, thresholds);
+    let plan = detect::try_detect_silences(&frames, thresholds)
+        .and_then(|silences| plan::try_build_plan(&silences, config, source_duration, thresholds))
+        .ok_or_else(|| {
+            AnalysisError::InvalidConfig("edit plan timing cannot be represented".to_owned())
+        })?;
     Ok(Analysis {
         sample_rate,
         config: config.clone(),
@@ -361,6 +369,56 @@ mod tests {
             samples.resize(samples.len() + count, amplitude);
         }
         samples
+    }
+
+    #[test]
+    fn analysis_returns_an_error_for_unrepresentable_or_invalid_timing() {
+        let config = brisk_config();
+        // 1 + 1/2 cannot overflow. Replacing 1 with i128::MAX needs a
+        // numerator larger than i128 even after reduction.
+        let quiet = |start| AudioFrame {
+            index: 0,
+            start,
+            duration: Rational::new(1, 2).unwrap(),
+            window_duration: Rational::new(1, 2).unwrap(),
+            rms_dbfs: DBFS_FLOOR,
+            peak_dbfs: DBFS_FLOOR,
+        };
+        let limit = Rational::new(i128::MAX, 1).unwrap();
+        assert!(analyze_frames(&[quiet(Rational::ONE)], &config, 2.into(), 16_000).is_ok());
+        assert!(matches!(
+            analyze_frames(&[quiet(limit)], &config, limit, 16_000),
+            Err(AnalysisError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            analyze_frames(&[], &config, (-1).into(), 16_000),
+            Err(AnalysisError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            analyze_frames(&[], &config, Rational::ZERO, 0),
+            Err(AnalysisError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn analysis_rejects_a_margin_with_an_unrepresentable_cut_boundary() {
+        // The silent half-second starts at 1/4 s. Adding 1/(2^127-1) s
+        // produces a fraction with a reduced denominator of 4*(2^127-1).
+        let mut config = brisk_config();
+        config.frame.window = Seconds(Rational::new(1, 4).unwrap());
+        config.frame.hop = config.frame.window;
+        config.margins.after = Rational::new(1, i128::MAX).unwrap();
+        let samples = [0.5, 0.0, 0.0, 0.5];
+        assert!(matches!(
+            analyze_samples(&samples, 4, &config),
+            Err(AnalysisError::InvalidConfig(_))
+        ));
+        config.margins.after = Rational::new(1, 8).unwrap();
+        let analysis = analyze_samples(&samples, 4, &config).unwrap();
+        assert_eq!(
+            analysis.plan.cut_segments()[0].start,
+            Rational::new(3, 8).unwrap()
+        );
     }
 
     #[test]

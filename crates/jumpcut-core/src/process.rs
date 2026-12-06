@@ -2,6 +2,8 @@
 
 use std::io::{self, Read};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -28,13 +30,32 @@ pub(crate) struct Deadline {
 }
 
 impl Deadline {
-    pub(crate) fn watch(mut child: Child, timeout: Duration) -> Self {
+    pub(crate) fn watch(child: Child, timeout: Duration) -> Self {
+        Self::watch_until(child, timeout, None)
+    }
+
+    pub(crate) fn watch_until(
+        mut child: Child,
+        timeout: Duration,
+        stop: Option<Arc<AtomicBool>>,
+    ) -> Self {
         let (cancel, cancelled) = mpsc::channel();
         let started = Instant::now();
         let waiter = thread::spawn(move || {
             loop {
                 if let Some(status) = child.try_wait()? {
                     return Ok(status);
+                }
+                if stop
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::Acquire))
+                {
+                    let _ = child.kill();
+                    child.wait()?;
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "subprocess cancelled",
+                    ));
                 }
                 let remaining = timeout.saturating_sub(started.elapsed());
                 if remaining.is_zero() {

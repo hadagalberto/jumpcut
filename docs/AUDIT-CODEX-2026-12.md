@@ -63,3 +63,55 @@ debug and release profiles. The two-hour release timing
 assertion passed with `JUMPCUT_CHECK_PERFORMANCE` enabled, and all five
 Criterion cases passed in test mode. The pinned DTD checksum and the separate
 PAL and NTSC JSON, EDL and concat checks passed offline.
+
+## Correctness and security pass
+
+### Findings
+
+| ID | Severity | Location | Description | Fix | Test |
+| --- | --- | --- | --- | --- | --- |
+| JC-15 | High | `analysis/detect.rs`, `analysis/plan.rs` | Extreme, parseable timings could panic while detecting silence, applying margins, snapping boundaries or calculating edit durations. | Use checked arithmetic inside the fallible analysis entry points. Reject negative source durations and zero sample rates. | `analysis_returns_an_error_for_unrepresentable_or_invalid_timing`, `analysis_rejects_a_margin_with_an_unrepresentable_cut_boundary` |
+| JC-16 | Medium | `rational.rs`, `timecode.rs`, `export/mod.rs` | Representable sums could fail when intermediate products overflowed. Padded decimals could fail to parse, and ffconcat fell back to approximate timestamps. | Reduce wider integer intermediates before narrowing and round scaled times exactly. Strip insignificant decimal zeroes before building the scale. | `large_intermediates_cancel_before_narrowing`, `decimal_trailing_zeroes_do_not_change_representability`, `concat_rounds_large_seconds_without_float_conversion` |
+| JC-17 | Medium | `analysis/frame.rs` | The documented case of a measurement window shorter than its hop was rejected. A streaming implementation also needs to distinguish a complete hop from a partial final hop. | Measure the window, discard the intervening samples and emit a final partial hop at end of input. | `chunked_windows_match_direct_sample_slices`, `gapped_analysis_does_not_buffer_the_unmeasured_audio` |
+| JC-18 | High | `render.rs` | Seeked concat encodes omitted packets for delayed tracks and tracks that ended before another kept span. | Align audio on the seek-relative timeline, pad each track to the segment duration, and mix after alignment. | `concat_render_keeps_delayed_and_ended_tracks_aligned` uses FFmpeg's volume meter on both rendered tracks. |
+| JC-19 | Medium | `render.rs` | Lossy UTF-8 conversion could send FFmpeg a different Unix path from the one opened by analysis. | Pass native paths to FFmpeg. The existing public helpers for showing arguments still return strings. | `renderer_opens_the_exact_native_source_path` |
+| JC-20 | Medium | `tool.rs` | Windows batch wrappers could be selected for media calls with untrusted filenames or tags. Unix discovery could stop at a file without execute permission. | Resolve an absolute executable path for each media tool, require native `.exe` files on Windows and check execute bits on Unix. | `media_lookup_skips_batch_wrappers_on_path`, `media_lookup_skips_non_executable_path_entries` |
+| JC-21 | Medium | `export/mod.rs`, NLE exporters | A mixed-rate export could place clips or start timecode between declared frames and extend past the last whole source frame. | Project source boundaries and the record cursor onto the export grid, and keep clips within the whole-frame source range. | `fcpxml_projects_mixed_source_and_edit_rates_onto_the_declared_grid`, updated NTSC snapshots and xmeml frame-count checks |
+| JC-22 | Medium | `decode.rs`, `analysis/file.rs` | Whole-file PCM collection could allocate without a bound. Combining tracks retained a second full measurement array. | Limit whole-file collection, keep the streaming decoder available, and reduce each track into the shared frame grid in chunks. | `whole_file_decode_enforces_its_sample_limit`, `stream_reduction_counts_overlapping_chunks_against_their_source_offset` |
+| JC-23 | Medium | `render.rs`, `process.rs` | One failed encode could leave sibling encoders running until they finished or reached their own deadlines. | Preserve the first error, signal the other workers and reap their children. | `segment_cancellation_reaps_an_in_flight_child` |
+| JC-24 | Medium | `render.rs`, `analysis/plan.rs` | Chapter remapping rescanned the full edit list for each chapter. An unrepresentable cue could panic the render. | Map sorted chapters in one pass and omit a cue whose exact record time cannot fit. | `unrepresentable_chapter_boundary_does_not_panic_or_shift_other_chapters`, existing chapter boundary tests |
+| JC-25 | Medium | `render.rs` | The default H.264 encoder failed when writing video to WebM. | Select VP9 with the existing CRF setting for WebM and preserve explicit encoder selection. | `default_webm_render_uses_compatible_video_and_audio_codecs` |
+| JC-26 | Low | `Cargo.lock` | RustSec reported that `pin-project-lite` 0.2.18 was yanked. | Update the locked dependency to 0.2.19. | `cargo audit --deny warnings` |
+
+### Suspected but unconfirmed
+
+- Variable-frame-rate sources and user-supplied frame rates can differ from
+  the actual decoded presentation timestamps. The local media fixtures
+  cover constant-rate sources.
+- Native editors can interpret retimes, relinking and generic audio format
+  metadata differently. The tests cover XML/JSON structures and frame
+  coordinates, with native editor imports outside the test environment.
+
+### Known limitations
+
+- FFmpeg and ffprobe run as local applications with their own resource
+  usage and file access. Allowed local containers may reference other
+  files on disk. The RustSec scan covers the Cargo lockfile.
+- The streaming PCM path keeps its existing measurement-frame limit.
+  Verbose preview and timeline exporters can still allocate in proportion
+  to the number of edits. A large retimed render can require a large
+  FFmpeg filter graph.
+- Stream copy remains keyframe-imprecise. FFconcat export can describe
+  speed-ups only in comments. FFconcat requires a path it can represent
+  as UTF-8 on one line.
+- This pass uses headless checks on Windows. The GitHub Actions jobs cover
+  Ubuntu, macOS and third-party NLE adapter imports.
+
+### Local verification
+
+On Windows with FFmpeg 9.0.2, 219 tests passed in both debug and release
+profiles. The workspace build, all-target type check, formatting, Clippy with
+warnings denied, Rust 1.85 compatibility check and pinned DTD checksum passed.
+The opt-in two-hour timing assertion and all five Criterion test cases passed.
+RustSec 0.23.0 found no vulnerabilities or warnings in 125 locked dependencies
+using advisory database revision `7720381ba`.

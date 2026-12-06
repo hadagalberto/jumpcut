@@ -139,11 +139,6 @@ impl FrameAnalyzer {
                 "frame window and hop must be at least one sample".to_owned(),
             ));
         }
-        if window_samples < hop_samples {
-            return Err(AnalysisError::InvalidConfig(
-                "frame window must be at least as long as the hop".to_owned(),
-            ));
-        }
         if window_samples.div_ceil(hop_samples) > MAX_WINDOW_OVERLAP {
             return Err(AnalysisError::InvalidConfig(
                 "frame window must be at most 256 hops long".to_owned(),
@@ -183,6 +178,9 @@ impl FrameAnalyzer {
     /// window is now available.
     #[must_use]
     pub fn push(&mut self, samples: &[f32]) -> Vec<AudioFrame> {
+        if self.window_samples < self.hop_samples {
+            return self.push_gapped(samples);
+        }
         self.total_samples += samples.len() as u64;
         self.buffer.extend_from_slice(samples);
 
@@ -190,7 +188,7 @@ impl FrameAnalyzer {
         loop {
             let frame_start = self.next_hop;
             let frame_end = frame_start.saturating_add(self.window_samples as u64);
-            if self.buffer_start.saturating_add(self.buffer.len() as u64) < frame_end {
+            if frame_end > self.total_samples {
                 break;
             }
             let from = usize::try_from(frame_start - self.buffer_start).unwrap_or(usize::MAX);
@@ -202,6 +200,27 @@ impl FrameAnalyzer {
         emitted
     }
 
+    fn push_gapped(&mut self, mut samples: &[f32]) -> Vec<AudioFrame> {
+        let mut emitted = Vec::new();
+        while !samples.is_empty() {
+            let consumed = usize::try_from(self.total_samples - self.next_hop)
+                .expect("the current hop fits in usize");
+            let count = (self.hop_samples - consumed).min(samples.len());
+            let measured = count.min(self.window_samples.saturating_sub(consumed));
+            self.buffer.extend_from_slice(&samples[..measured]);
+            self.total_samples += count as u64;
+            samples = &samples[count..];
+            if consumed + count == self.hop_samples {
+                let (rms, peak) = measure(&self.buffer);
+                emitted.push(self.make_frame(self.next_hop, rms, peak, self.window_samples));
+                self.next_hop = self.total_samples;
+                self.buffer_start = self.next_hop;
+                self.buffer.clear();
+            }
+        }
+        emitted
+    }
+
     /// Emits the trailing frames whose windows are only partially filled and
     /// verifies that no samples were lost.
     #[must_use]
@@ -210,11 +229,11 @@ impl FrameAnalyzer {
         while self.next_hop < self.total_samples {
             let frame_start = self.next_hop;
             let from = usize::try_from(frame_start - self.buffer_start).unwrap_or(usize::MAX);
-            let covered = self.buffer.len() - from;
+            let covered = (self.buffer.len() - from).min(self.window_samples);
             if covered == 0 {
                 break;
             }
-            let (rms, peak) = measure(&self.buffer[from..]);
+            let (rms, peak) = measure(&self.buffer[from..from + covered]);
             emitted.push(self.make_frame(frame_start, rms, peak, covered));
             self.next_hop += self.hop_samples as u64;
         }
@@ -307,6 +326,68 @@ pub fn frames_from_samples(
 )]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 48,
+            rng_seed: proptest::test_runner::RngSeed::Fixed(2_026_122),
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn chunked_windows_match_direct_sample_slices(
+            samples in prop::collection::vec(-8_i8..=8, 0..80),
+            window in 1_usize..8,
+            hop in 1_usize..12,
+            chunk in 1_usize..16,
+        ) {
+            let rate = 1000;
+            let seconds = |samples: usize| Rational::new(samples as i128, i128::from(rate)).unwrap();
+            let config = FrameConfig {
+                window: Seconds(seconds(window)),
+                hop: Seconds(seconds(hop)),
+            };
+            let samples: Vec<f32> = samples.into_iter().map(|value| f32::from(value) / 8.0).collect();
+            let frames = frames_from_chunks(samples.chunks(chunk), rate, &config).unwrap();
+            prop_assert_eq!(frames.len(), samples.len().div_ceil(hop));
+            for (frame, start) in frames.iter().zip((0..samples.len()).step_by(hop)) {
+                // Slice the original PCM directly, independent of the analyzer's
+                // buffer and chunk boundaries. 10 log10(mean(x²)) is RMS dBFS.
+                let covered = window.min(samples.len() - start);
+                let pcm = &samples[start..start + covered];
+                let power = pcm.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>();
+                let mean = power / f64::from(u32::try_from(covered).unwrap());
+                let rms = (10.0 * mean.log10()).max(DBFS_FLOOR);
+                prop_assert_eq!(frame.start, seconds(start));
+                prop_assert_eq!(frame.duration, seconds(hop.min(samples.len() - start)));
+                prop_assert_eq!(frame.window_duration, seconds(covered));
+                prop_assert!((frame.rms_dbfs - rms).abs() < 1e-10);
+            }
+        }
+    }
+
+    #[test]
+    fn gapped_analysis_does_not_buffer_the_unmeasured_audio() {
+        // At 1 kHz only the first two samples of the 80-sample hop are
+        // measured. The louder remaining samples must not affect the RMS.
+        let config = FrameConfig {
+            window: Seconds(Rational::new(2, 1000).unwrap()),
+            hop: Seconds(Rational::new(80, 1000).unwrap()),
+        };
+        let mut analyzer = FrameAnalyzer::new(1000, config).unwrap();
+        assert!(analyzer.push(&[0.125, 0.125]).is_empty());
+        assert!(analyzer.push(&[1.0; 76]).is_empty());
+        assert_eq!(analyzer.buffer.len(), 2);
+        let frames = analyzer.push(&[1.0, 1.0, 0.5]);
+        assert_eq!(frames.len(), 1);
+        assert!((frames[0].rms_dbfs - 20.0 * 0.125_f64.log10()).abs() < 1e-10);
+        let tail = analyzer.finish();
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].duration, Rational::new(1, 1000).unwrap());
+        assert!((tail[0].rms_dbfs - 20.0 * 0.5_f64.log10()).abs() < 1e-10);
+    }
 
     #[test]
     fn default_frame_config_is_30ms_over_10ms() {

@@ -21,9 +21,15 @@ use jumpcut_core::{
 
 #[test]
 fn combines_tracks_with_different_start_and_end_times() {
-    if !common::tools_available("combines_tracks_with_different_start_and_end_times") {
-        return;
-    }
+    check_uneven_tracks(jumpcut_core::DEFAULT_MAX_FILTER_SEGMENTS);
+}
+
+#[test]
+fn concat_render_keeps_delayed_and_ended_tracks_aligned() {
+    check_uneven_tracks(0);
+}
+
+fn check_uneven_tracks(max_filter_segments: usize) {
     let directory = tempfile::tempdir().unwrap();
     let input = directory.path().join("offsets.mka");
     common::ffmpeg(&[
@@ -73,7 +79,19 @@ fn combines_tracks_with_different_start_and_end_times() {
     // guest's two-second retained span. The guest must stay silent during
     // the first retained span, rather than being pulled forward to t=0.
     let output = directory.path().join("offsets-cut.mka");
-    render(&input, &output, &combined, &RenderOptions::default()).unwrap();
+    let options = RenderOptions {
+        max_filter_segments,
+        ..RenderOptions::default()
+    };
+    let result = render(&input, &output, &combined, &options).unwrap();
+    assert_eq!(
+        result.strategy,
+        if max_filter_segments == 0 {
+            RenderStrategy::ConcatDemuxer
+        } else {
+            RenderStrategy::FilterScript
+        }
+    );
     assert!(common::mean_volume(&output, 1, 0.1, 0.5) < -60.0);
     assert!(common::mean_volume(&output, 1, 1.4, 0.5) > -30.0);
     assert!(common::mean_volume(&output, 0, 1.4, 0.5) < -60.0);

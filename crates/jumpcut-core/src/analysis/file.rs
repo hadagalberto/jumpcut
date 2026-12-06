@@ -25,32 +25,44 @@ fn decode_frames(
     input: &Path,
     options: DecodeOptions,
     config: &AnalysisConfig,
-) -> Result<Vec<super::frame::AudioFrame>, AnalysisError> {
+    frames: &mut Vec<super::AudioFrame>,
+) -> Result<(), AnalysisError> {
     let mut analyzer = FrameAnalyzer::new(options.sample_rate, config.frame)?;
     let mut decoder = PcmDecoder::spawn_aligned(input, options)?;
-    let mut frames = Vec::new();
     let mut chunk = Vec::new();
+    let mut start = 0;
     loop {
         decoder.read_chunk_into(8_192, &mut chunk)?;
         if chunk.is_empty() {
             break;
         }
-        extend_file_frames(&mut frames, analyzer.push(&chunk), MAX_FILE_FRAMES)?;
+        let measured = analyzer.push(&chunk);
+        let count = measured.len();
+        merge_file_frames(frames, start, measured, MAX_FILE_FRAMES)?;
+        start += count;
     }
-    extend_file_frames(&mut frames, analyzer.finish(), MAX_FILE_FRAMES)?;
+    merge_file_frames(frames, start, analyzer.finish(), MAX_FILE_FRAMES)?;
     decoder.finish()?;
-    Ok(frames)
+    Ok(())
 }
 
-fn extend_file_frames(
+fn merge_file_frames(
     frames: &mut Vec<super::AudioFrame>,
+    start: usize,
     chunk: Vec<super::AudioFrame>,
     limit: usize,
 ) -> Result<(), AnalysisError> {
-    if chunk.len() > limit - frames.len() {
+    if chunk.len() > limit - start {
         return Err(AnalysisError::InvalidConfig(format!(
             "file analysis exceeds {limit} measurement frames; increase the hop"
         )));
+    }
+    let mut chunk = chunk.into_iter();
+    for (combined, other) in frames[start..].iter_mut().zip(&mut chunk) {
+        combined.rms_dbfs = combined.rms_dbfs.max(other.rms_dbfs);
+        combined.peak_dbfs = combined.peak_dbfs.max(other.peak_dbfs);
+        combined.duration = combined.duration.max(other.duration);
+        combined.window_duration = combined.window_duration.max(other.window_duration);
     }
     frames.extend(chunk);
     Ok(())
@@ -146,16 +158,7 @@ pub fn analyze_file(
         // Downmix before measurement so an interleaved stereo sample is
         // never counted as two sequential points on the source timeline.
         options.channels = 1;
-        let mut stream = decode_frames(input, options, &config)?;
-        if stream.len() > frames.len() {
-            std::mem::swap(&mut frames, &mut stream);
-        }
-        for (combined, other) in frames.iter_mut().zip(stream) {
-            combined.rms_dbfs = combined.rms_dbfs.max(other.rms_dbfs);
-            combined.peak_dbfs = combined.peak_dbfs.max(other.peak_dbfs);
-            combined.duration = combined.duration.max(other.duration);
-            combined.window_duration = combined.window_duration.max(other.window_duration);
-        }
+        decode_frames(input, options, &config, &mut frames)?;
     }
 
     let mut config = config;
@@ -210,9 +213,29 @@ mod tests {
         let next = frame(1, -20.0);
         let mut frames = vec![first];
         // Use two slots to exercise the same bound without large allocations.
-        extend_file_frames(&mut frames, vec![next], 2).unwrap();
-        assert!(extend_file_frames(&mut frames, vec![frame(2, -30.0)], 2).is_err());
+        merge_file_frames(&mut frames, 1, vec![next], 2).unwrap();
+        assert!(merge_file_frames(&mut frames, 2, vec![frame(2, -30.0)], 2).is_err());
         assert_eq!(frames, [first, next]);
+    }
+
+    #[test]
+    fn stream_reduction_counts_overlapping_chunks_against_their_source_offset() {
+        let mut frames = vec![frame(0, -10.0), frame(1, -70.0), frame(2, -30.0)];
+        let allocation = frames.as_ptr();
+        // The second stream wins only at indices 1 and 2. Its final frame
+        // also extends the combined grid. Overlap uses existing slots.
+        merge_file_frames(&mut frames, 0, vec![frame(0, -80.0), frame(1, -5.0)], 4).unwrap();
+        assert_eq!(frames.as_ptr(), allocation);
+        merge_file_frames(&mut frames, 2, vec![frame(2, -15.0), frame(3, -40.0)], 4).unwrap();
+        assert_eq!(
+            frames,
+            [
+                frame(0, -10.0),
+                frame(1, -5.0),
+                frame(2, -15.0),
+                frame(3, -40.0)
+            ]
+        );
     }
 
     #[test]

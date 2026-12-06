@@ -5,7 +5,7 @@
 //! material, so the `00:00:59;29 -> 00:01:00;02` boundary is represented
 //! correctly. Sped-up spans carry a motion effect and a speed comment.
 
-use crate::export::{ExportContext, ExportError, PRODUCT_NAME};
+use crate::export::{ExportContext, ExportError, PRODUCT_NAME, invalid_timeline};
 use std::fmt::Write;
 
 /// Renders a CMX3600 edit decision list for `context`.
@@ -27,10 +27,14 @@ pub fn export(context: &ExportContext<'_>) -> Result<String, ExportError> {
     // Source columns are media timecode: a camera file that starts at
     // 01:00:00:00 must be referenced from there, or NLEs cannot conform it.
     // Record columns describe the new timeline and start at zero.
-    let offset = context.source_offset();
-    for clip in context.nle_clips() {
-        let source_in = context.timecode(offset + clip.source_start)?.format();
-        let source_out = context.timecode(offset + clip.source_end)?.format();
+    let offset = context.nle_source_offset()?;
+    for clip in context.nle_clips()? {
+        let label = |time| -> Result<String, ExportError> {
+            let time = offset.checked_add(time).ok_or_else(invalid_timeline)?;
+            Ok(context.timecode(time)?.format())
+        };
+        let source_in = label(clip.source_start)?;
+        let source_out = label(clip.source_end)?;
         let record_in = context.timecode(clip.record_start)?.format();
         let record_out = context.timecode(clip.record_end)?.format();
         let _ = writeln!(

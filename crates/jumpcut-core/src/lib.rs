@@ -67,10 +67,12 @@ pub use timecode::{Timecode, TimecodeError};
 #[cfg(test)]
 mod process_tests {
     use std::io::Write;
-    use std::process::Command;
+    use std::process::{Command, Stdio};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
-    use super::process::{DIAGNOSTIC_LIMIT, capture};
+    use super::process::{DIAGNOSTIC_LIMIT, Deadline, capture};
 
     #[test]
     fn subprocess_capture_drains_both_pipes_and_enforces_its_deadline() {
@@ -102,5 +104,35 @@ mod process_tests {
                 assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
             }
         }
+    }
+
+    #[test]
+    fn segment_cancellation_reaps_an_in_flight_child() {
+        const MODE: &str = "JUMPCUT_CANCELLATION_TEST_CHILD";
+        if std::env::var_os(MODE).is_some() {
+            std::thread::sleep(Duration::from_secs(30));
+            return;
+        }
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "process_tests::segment_cancellation_reaps_an_in_flight_child",
+            ])
+            .env(MODE, "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut waiter =
+            Deadline::watch_until(child, Duration::from_secs(5), Some(cancelled.clone()));
+        cancelled.store(true, Ordering::Release);
+        // The child cannot finish its sleep within the watchdog deadline.
+        // Interrupted distinguishes cancellation from expiry without timing assertions.
+        assert_eq!(
+            waiter.wait().unwrap_err().kind(),
+            std::io::ErrorKind::Interrupted
+        );
     }
 }

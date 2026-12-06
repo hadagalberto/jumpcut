@@ -174,9 +174,10 @@ impl SegmentPlan {
     /// Total duration removed by hard cuts.
     #[must_use]
     pub fn removed_duration(&self) -> Rational {
-        self.cut_segments()
+        self.edits
             .iter()
-            .fold(Rational::ZERO, |total, span| total + span.duration())
+            .filter(|edit| !edit.is_kept())
+            .fold(Rational::ZERO, |total, edit| total + edit.span().duration())
     }
 
     /// Number of edits in the plan.
@@ -193,38 +194,42 @@ impl SegmentPlan {
     /// last retained media return `None`.
     #[must_use]
     pub fn source_to_record(&self, time: Rational) -> Option<RecordPosition> {
+        self.record_positions(std::iter::once(time))
+            .next()
+            .flatten()
+    }
+
+    /// Maps source times given in ascending order in one pass over the plan.
+    pub(crate) fn record_positions(
+        &self,
+        times: impl Iterator<Item = Rational>,
+    ) -> impl Iterator<Item = Option<RecordPosition>> {
+        let mut kept = self.edits.iter().filter(|edit| edit.is_kept()).peekable();
         let mut cursor = Rational::ZERO;
-        let mut pending_cut = false;
-        for edit in &self.edits {
-            let span = edit.span();
-            match edit {
-                Edit::Cut { .. } => {
-                    if time >= span.start && time < span.end {
-                        pending_cut = true;
-                    }
-                }
-                Edit::Keep { .. } | Edit::SpeedUp { .. } => {
-                    if pending_cut {
-                        return Some(RecordPosition {
-                            record: cursor,
-                            exact: false,
-                        });
-                    }
-                    let ratio = match edit {
-                        Edit::SpeedUp { speed, .. } => speed_ratio(*speed),
-                        _ => Rational::ONE,
-                    };
-                    if time >= span.start && time < span.end {
-                        return Some(RecordPosition {
-                            record: cursor + (time - span.start) / ratio,
-                            exact: true,
-                        });
-                    }
-                    cursor += span.duration() / ratio;
-                }
+        times.map(move |time| {
+            if time.is_negative() {
+                return None;
             }
-        }
-        None
+            while let Some(edit) = kept.peek() {
+                let span = edit.span();
+                let rate = match edit {
+                    Edit::SpeedUp { speed, .. } => speed_ratio(*speed),
+                    _ => Rational::ONE,
+                };
+                if time < span.end {
+                    let exact = time >= span.start;
+                    let record = if exact {
+                        cursor.checked_add(time.checked_sub(span.start)?.checked_div(rate)?)?
+                    } else {
+                        cursor
+                    };
+                    return Some(RecordPosition { record, exact });
+                }
+                cursor += span.duration() / rate;
+                kept.next();
+            }
+            None
+        })
     }
 }
 
@@ -267,10 +272,10 @@ fn normalize_cuts(cuts: Vec<Span>, duration: Rational) -> Vec<Span> {
 /// Removes kept spans shorter than `min_clip` by absorbing them into the
 /// neighbouring cut. A single kept span covering the whole source is exempt:
 /// an entirely speech file must never be reduced to an empty plan.
-fn enforce_min_clip(cuts: Vec<Span>, duration: Rational, min_clip: Rational) -> Vec<Span> {
+fn enforce_min_clip(cuts: Vec<Span>, duration: Rational, min_clip: Rational) -> Option<Vec<Span>> {
     let mut cuts = cuts.into_iter();
     let Some((start, end)) = cuts.next() else {
-        return Vec::new();
+        return Some(Vec::new());
     };
     let mut current = (
         if start < min_clip {
@@ -282,18 +287,18 @@ fn enforce_min_clip(cuts: Vec<Span>, duration: Rational, min_clip: Rational) -> 
     );
     let mut result = Vec::new();
     for (start, end) in cuts {
-        if start - current.1 < min_clip {
+        if start.checked_sub(current.1)? < min_clip {
             current.1 = end;
         } else {
             result.push(current);
             current = (start, end);
         }
     }
-    if duration - current.1 < min_clip {
+    if duration.checked_sub(current.1)? < min_clip {
         current.1 = duration;
     }
     result.push(current);
-    result
+    Some(result)
 }
 
 fn build_edits(cuts: Vec<(Span, Option<f64>)>, duration: Rational) -> Vec<Edit> {
@@ -335,6 +340,11 @@ fn build_edits(cuts: Vec<(Span, Option<f64>)>, duration: Rational) -> Vec<Edit> 
 /// Manual [`EditOverrides`] are applied after margins: a forced cut removes
 /// exactly its range, and a forced keep survives silence detection, gap
 /// merging and minimum-clip absorption.
+///
+/// # Panics
+///
+/// Panics when an intermediate timing value cannot be represented by a
+/// [`Rational`]. Use the fallible analysis entry points for external input.
 #[must_use]
 pub fn build_plan(
     silences: &[SilenceRegion],
@@ -342,71 +352,73 @@ pub fn build_plan(
     source_duration: Rational,
     thresholds: DetectionThresholds,
 ) -> SegmentPlan {
-    let timeline_end = config
-        .frame_rate
-        .map_or(source_duration, |rate| {
-            source_duration.floored_to_frame(rate)
-        })
-        .max(Rational::ZERO);
+    try_build_plan(silences, config, source_duration, thresholds)
+        .expect("edit plan timing overflow")
+}
+
+pub(super) fn try_build_plan(
+    silences: &[SilenceRegion],
+    config: &AnalysisConfig,
+    source_duration: Rational,
+    thresholds: DetectionThresholds,
+) -> Option<SegmentPlan> {
+    let boundary = |time, rounding| match config.frame_rate {
+        Some(rate) => snap_boundary(time, rate, rounding),
+        None => Some(time),
+    };
+    let timeline_end = boundary(source_duration, Rational::floor)?.max(Rational::ZERO);
     let mut cuts: Vec<Span> = Vec::new();
     for region in silences {
-        if region.duration() < config.min_silence {
+        let duration = region.end.checked_sub(region.start)?;
+        if duration < config.min_silence {
             continue;
         }
-        if config.margins.after >= region.duration() || config.margins.before >= region.duration() {
+        if config.margins.after >= duration || config.margins.before >= duration {
             continue;
         }
-        let start = region.start + config.margins.after;
-        let end = region.end - config.margins.before;
+        let start = region.start.checked_add(config.margins.after)?;
+        let end = region.end.checked_sub(config.margins.before)?;
         if start < end {
             cuts.push((start, end));
         }
     }
 
-    let keeps: Vec<Span> = config
-        .overrides
-        .keep
-        .iter()
-        .map(|span| (span.start.min(timeline_end), span.end.min(timeline_end)))
-        .map(|(start, end)| match config.frame_rate {
-            // Widen forced keeps to whole frames so snapping never trims them.
-            Some(rate) => (start.floored_to_frame(rate), end.ceiled_to_frame(rate)),
-            None => (start, end),
-        })
-        .collect();
-    let keeps = normalize_cuts(keeps, timeline_end);
+    let manual_ranges = |ranges: &[TimeSpan]| {
+        let ranges = ranges
+            .iter()
+            .map(|span| {
+                let start = boundary(span.start.min(timeline_end), Rational::floor)?;
+                let end = boundary(span.end.min(timeline_end), Rational::ceil)?;
+                Some((start, end))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(normalize_cuts(ranges, timeline_end))
+    };
+    // Widen forced ranges to whole frames so snapping never trims them.
+    let keeps = manual_ranges(&config.overrides.keep)?;
     let mut cuts = subtract_spans(normalize_cuts(cuts, timeline_end), &keeps);
     if let Some(rate) = config.frame_rate {
         for (start, end) in &mut cuts {
-            *start = start.snapped_to_frame(rate);
-            *end = end.snapped_to_frame(rate);
+            *start = snap_boundary(*start, rate, Rational::round)?;
+            *end = snap_boundary(*end, rate, Rational::round)?;
         }
     }
     // The gap between two kept spans is an interior cut. Restore short gaps
     // to join the spans, leaving leading or trailing silence eligible to cut.
-    let mut cuts = normalize_cuts(cuts, timeline_end);
-    cuts.retain(|&(start, end)| {
-        start.is_zero() || end == timeline_end || end - start >= config.merge_gap
-    });
-    let forced = config
-        .overrides
-        .cut
-        .iter()
-        .map(|span| {
-            let start = span.start.min(timeline_end);
-            let end = span.end.min(timeline_end);
-            config.frame_rate.map_or((start, end), |rate| {
-                (start.floored_to_frame(rate), end.ceiled_to_frame(rate))
-            })
-        })
-        .collect();
-    let forced = normalize_cuts(forced, timeline_end);
+    let mut merged = Vec::new();
+    for (start, end) in normalize_cuts(cuts, timeline_end) {
+        if start.is_zero() || end == timeline_end || end.checked_sub(start)? >= config.merge_gap {
+            merged.push((start, end));
+        }
+    }
+    let mut cuts = merged;
+    let forced = manual_ranges(&config.overrides.cut)?;
     cuts.extend(forced.iter().copied());
     let cuts = enforce_min_clip(
         normalize_cuts(cuts, timeline_end),
         timeline_end,
         config.min_clip,
-    );
+    )?;
     // Minimum-clip cleanup may grow cuts across forced keeps.
     let mut cuts = subtract_spans(cuts, &keeps);
     let decisions = if let Some(speed) = config.silent_speed {
@@ -429,14 +441,43 @@ pub fn build_plan(
         edits = invert_edits(edits);
     }
 
-    SegmentPlan {
+    let plan = SegmentPlan {
         source_duration,
         timeline_end,
         frame_rate: config.frame_rate,
         thresholds,
         silence_regions: silences.to_vec(),
         edits,
+    };
+    validate_durations(&plan)?;
+    Some(plan)
+}
+
+fn snap_boundary(
+    time: Rational,
+    rate: FrameRate,
+    rounding: fn(Rational) -> i128,
+) -> Option<Rational> {
+    let rate = rate.as_rational();
+    let frames = rounding(time.checked_mul(rate)?);
+    Rational::new(frames, 1).ok()?.checked_div(rate)
+}
+
+fn validate_durations(plan: &SegmentPlan) -> Option<()> {
+    let mut output = Rational::ZERO;
+    let mut removed = Rational::ZERO;
+    for edit in &plan.edits {
+        let span = edit.span();
+        let duration = span.end.checked_sub(span.start)?;
+        match edit {
+            Edit::Cut { .. } => removed = removed.checked_add(duration)?,
+            Edit::Keep { .. } => output = output.checked_add(duration)?,
+            Edit::SpeedUp { speed, .. } => {
+                output = output.checked_add(duration.checked_div(speed_ratio(*speed))?)?;
+            }
+        }
     }
+    Some(())
 }
 
 /// Subtracts sorted, disjoint holes from sorted, disjoint spans.

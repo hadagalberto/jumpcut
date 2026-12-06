@@ -75,9 +75,8 @@ impl Timecode {
         }
         let invalid = || TimecodeError::InvalidComponent(seconds.to_string());
         let frames = seconds
-            .checked_mul(frame_rate.as_rational())
-            .ok_or_else(invalid)?
-            .round();
+            .checked_scaled_round(frame_rate.as_rational())
+            .ok_or_else(invalid)?;
         let frames = u64::try_from(frames).map_err(|_| invalid())?;
         Self::new(frames, frame_rate, drop_frame)
     }
@@ -232,6 +231,23 @@ impl FromStr for Timecode {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn rounds_timecode_with_large_fractional_intermediates() {
+        // 30 * (1 - 1/(2^127-1)) is within half a frame of 30. The
+        // intermediate numerator does not fit in i128.
+        let seconds = Rational::new(i128::MAX - 1, i128::MAX).unwrap();
+        let tc = Timecode::from_seconds(seconds, FrameRate::FPS_30, false).unwrap();
+        assert_eq!(tc.format(), "00:00:01:00");
+        assert!(
+            Timecode::from_seconds(
+                Rational::new(i128::MAX, 1).unwrap(),
+                FrameRate::FPS_30,
+                false,
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn exact_ntsc_drop_frame_and_large_nominal_rates() {

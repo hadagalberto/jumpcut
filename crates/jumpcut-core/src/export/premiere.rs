@@ -39,14 +39,15 @@ pub fn export(context: &ExportContext<'_>) -> Result<String, ExportError> {
     let width = context.video.width;
     let height = context.video.height;
     let name = xml_escape(&context.source_name());
-    let clips = context.nle_clips();
+    let clips = context.nle_clips()?;
     let total_frames = clips
         .last()
         .map_or(0, |clip| context.frames(clip.record_end));
     // The source timecode belongs to the media file, not to a particular clip.
     // It is emitted once: the media's start timecode (frame zero when it has
     // none). Clip <in>/<out> stay media-relative, as the xmeml docs require.
-    let source_tc = context.timecode(context.source_offset())?.format();
+    let source_tc = context.timecode(context.nle_source_offset()?)?;
+    let media_frames = context.checked_frames(context.analysis.plan.source_duration)?;
     let tc_format = if context.drop_frame { "DF" } else { "NDF" };
 
     let mut out = String::new();
@@ -72,7 +73,15 @@ pub fn export(context: &ExportContext<'_>) -> Result<String, ExportError> {
         out.push_str("        </format>\n");
         out.push_str("        <track>\n");
         out.push_str(&clip_items(
-            context, &clips, false, rate, ntsc, &name, &source_tc, tc_format,
+            context,
+            &clips,
+            false,
+            rate,
+            ntsc,
+            &name,
+            source_tc,
+            tc_format,
+            media_frames,
         ));
         out.push_str("        </track>\n");
         out.push_str("      </video>\n");
@@ -87,7 +96,15 @@ pub fn export(context: &ExportContext<'_>) -> Result<String, ExportError> {
     out.push_str("        </format>\n");
     out.push_str("        <track>\n");
     out.push_str(&clip_items(
-        context, &clips, true, rate, ntsc, &name, &source_tc, tc_format,
+        context,
+        &clips,
+        true,
+        rate,
+        ntsc,
+        &name,
+        source_tc,
+        tc_format,
+        media_frames,
     ));
     out.push_str("        </track>\n");
     out.push_str("      </audio>\n");
@@ -116,13 +133,12 @@ fn clip_items(
     rate: u32,
     ntsc: &str,
     name: &str,
-    source_tc: &str,
+    source_tc: crate::Timecode,
     tc_format: &str,
+    media_frames: u64,
 ) -> String {
     let width = context.video.width;
     let height = context.video.height;
-    // Media length in frames, not the out point of the first clip.
-    let media_frames = context.frames(context.analysis.plan.source_duration);
     let url = xml_escape(&file_url(context.source));
     let mut out = String::new();
     for clip in clips {
@@ -171,11 +187,7 @@ fn clip_items(
             out.push_str(&rate_block("              ", rate, ntsc));
             let _ = writeln!(out, "              <timecode>");
             let _ = writeln!(out, "                <string>{source_tc}</string>");
-            let _ = writeln!(
-                out,
-                "                <frame>{}</frame>",
-                context.frames(context.source_offset())
-            );
+            let _ = writeln!(out, "                <frame>{}</frame>", source_tc.frames());
             out.push_str(&rate_block("                ", rate, ntsc));
             let _ = writeln!(
                 out,

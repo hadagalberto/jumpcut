@@ -412,7 +412,7 @@ fn probe_with_tool(tool: &OsStr, path: &Path) -> Result<MediaInfo, ProbeError> {
     if !path.is_file() {
         return Err(ProbeError::InputNotFound(path.to_path_buf()));
     }
-    let executable = tool::find(&tool_name).ok_or_else(|| ProbeError::ToolMissing {
+    let executable = tool::find_media_tool(&tool_name).ok_or_else(|| ProbeError::ToolMissing {
         tool: tool_name.clone(),
     })?;
     let spawn_error = |source: io::Error| match source.kind() {

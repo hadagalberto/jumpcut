@@ -19,6 +19,72 @@ use jumpcut_core::{
 };
 
 #[test]
+fn default_webm_render_uses_compatible_video_and_audio_codecs() {
+    let directory = tempfile::tempdir().unwrap();
+    let input = directory.path().join("source.mp4");
+    let output = directory.path().join("cut.webm");
+    common::ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=64x64:rate=10:duration=1",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=sample_rate=48000:duration=1",
+        "-c:v",
+        "libx264",
+        "-c:a",
+        "aac",
+        input.to_str().unwrap(),
+    ]);
+    let analysis = analyze_file(
+        &input,
+        StreamSelection::Single(0),
+        DecodeOptions::default(),
+        AnalysisConfig::default(),
+    )
+    .unwrap();
+    render(&input, &output, &analysis, &RenderOptions::default()).unwrap();
+    // WebM supports VP9 video and Opus audio, whereas H.264 is not
+    // a WebM video codec. https://www.webmproject.org/docs/container/
+    let info = jumpcut_core::probe_file(&output).unwrap();
+    assert_eq!(info.video.unwrap().codec, "vp9");
+    assert_eq!(info.audio[0].codec, "opus");
+    assert_eq!(common::video_frame_count(&output), 10);
+}
+
+#[cfg(unix)]
+#[test]
+fn renderer_opens_the_exact_native_source_path() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let wav = directory.path().join("tone.wav");
+    common::ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=500:duration=1",
+        wav.to_str().unwrap(),
+    ]);
+    let input = directory.path().join(OsStr::from_bytes(b"tone-\xff.wav"));
+    std::fs::rename(wav, &input).unwrap();
+    let output = directory.path().join("cut.wav");
+    let analysis = analyze_file(
+        &input,
+        StreamSelection::Single(0),
+        DecodeOptions::default(),
+        AnalysisConfig::default(),
+    )
+    .unwrap();
+    render(&input, &output, &analysis, &RenderOptions::default()).unwrap();
+    // The one-second 1/8-amplitude sine fixture is around -21 dBFS RMS.
+    assert!(common::mean_volume(&output, 0, 0.2, 0.5) > -25.0);
+}
+
+#[test]
 fn seeked_segments_keep_exact_frame_count() {
     if !common::tools_available("seeked_segments_keep_exact_frame_count") {
         return;

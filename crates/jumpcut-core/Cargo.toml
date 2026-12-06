@@ -13,6 +13,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
+num-bigint = "0.4"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
