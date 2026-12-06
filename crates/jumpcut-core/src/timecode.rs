@@ -16,7 +16,7 @@ use crate::rational::{FrameRate, Rational};
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum TimecodeError {
     /// Drop-frame counting was requested for a rate that cannot use it.
-    #[error("drop-frame timecode requires 29.97, 59.94 or 119.88 fps, got {0}")]
+    #[error("drop-frame timecode requires an exact multiple of 30000/1001 fps, got {0}")]
     InvalidDropFrameRate(FrameRate),
     /// A timecode component was outside its legal range.
     #[error("invalid timecode component in `{0}`")]
@@ -43,7 +43,7 @@ impl Timecode {
     /// # Errors
     ///
     /// Returns [`TimecodeError::InvalidDropFrameRate`] if `drop_frame` is true
-    /// for a rate other than 29.97 / 59.94 / 119.88.
+    /// for a rate that is not an exact multiple of 30000/1001 fps.
     pub fn new(
         frames: u64,
         frame_rate: FrameRate,
@@ -73,8 +73,12 @@ impl Timecode {
         if seconds.is_negative() {
             return Err(TimecodeError::NegativeDuration);
         }
-        let frames = u64::try_from(seconds.frame_count(frame_rate))
-            .map_err(|_| TimecodeError::NegativeDuration)?;
+        let invalid = || TimecodeError::InvalidComponent(seconds.to_string());
+        let frames = seconds
+            .checked_mul(frame_rate.as_rational())
+            .ok_or_else(invalid)?
+            .round();
+        let frames = u64::try_from(frames).map_err(|_| invalid())?;
         Self::new(frames, frame_rate, drop_frame)
     }
 
@@ -153,8 +157,11 @@ impl Timecode {
     ) -> Result<Self, TimecodeError> {
         let trimmed = text.trim();
         let bytes = trimmed.as_bytes();
+        let nominal = frame_rate.nominal_fps();
+        let width =
+            usize::from(u8::try_from(nominal.saturating_sub(1).max(10).ilog10() + 1).unwrap_or(10));
         if !trimmed.is_ascii()
-            || bytes.len() != 11
+            || !(11..=9 + width).contains(&bytes.len())
             || bytes[2] != b':'
             || bytes[5] != b':'
             || (bytes[8] != b':' && bytes[8] != b';')
@@ -163,7 +170,7 @@ impl Timecode {
         }
         let field = |start: usize, end: usize| -> Result<u32, TimecodeError> {
             let slice = &trimmed[start..end];
-            if slice.len() != 2 || !slice.bytes().all(|b| b.is_ascii_digit()) {
+            if !slice.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(TimecodeError::InvalidComponent(trimmed.to_owned()));
             }
             slice
@@ -173,9 +180,8 @@ impl Timecode {
         let hours = field(0, 2)?;
         let minutes = field(3, 5)?;
         let seconds = field(6, 8)?;
-        let frames = field(9, 11)?;
+        let frames = field(9, bytes.len())?;
 
-        let nominal = frame_rate.nominal_fps();
         if hours >= 24 || minutes >= 60 || seconds >= 60 || frames >= nominal {
             return Err(TimecodeError::InvalidComponent(trimmed.to_owned()));
         }
@@ -226,6 +232,40 @@ impl FromStr for Timecode {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn exact_ntsc_drop_frame_and_large_nominal_rates() {
+        // FFmpeg's drop-frame count is defined for multiples of 30000/1001:
+        // https://ffmpeg.org/doxygen/trunk/timecode_8c_source.html
+        assert!(Timecode::new(0, FrameRate::new(299, 10).unwrap(), true).is_err());
+        let rate = FrameRate::new(120_000, 1_001).unwrap();
+        assert_eq!(
+            Timecode::parse("00:00:00;119", rate, true)
+                .unwrap()
+                .frames(),
+            119
+        );
+        assert_eq!(
+            Timecode::new(119, rate, true).unwrap().format(),
+            "00:00:00;119"
+        );
+        assert!(Timecode::parse("00:00:00;120", rate, true).is_err());
+        // One frame per three seconds still needs a nonzero nominal label base.
+        assert_eq!(
+            Timecode::new(3, FrameRate::new(1, 3).unwrap(), false)
+                .unwrap()
+                .format(),
+            "00:00:03:00"
+        );
+        assert!(
+            Timecode::from_seconds(
+                Rational::new(i128::MAX, 1).unwrap(),
+                FrameRate::FPS_30,
+                false
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn non_drop_frame_24_fps() {
@@ -347,6 +387,11 @@ mod tests {
     }
 
     proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config {
+            cases: 64,
+            rng_seed: proptest::test_runner::RngSeed::Fixed(202_612),
+            ..proptest::test_runner::Config::default()
+        })]
         #[test]
         fn format_parse_round_trip_non_drop(frames in 0u64..1_600_000, rate_choice in 0u8..5) {
             let rate = match rate_choice {

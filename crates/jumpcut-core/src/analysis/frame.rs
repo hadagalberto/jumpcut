@@ -10,6 +10,10 @@ use serde::Serialize;
 
 use super::{AnalysisError, DBFS_FLOOR, Seconds};
 
+// About a minute of mono PCM at the CLI's 16 kHz analysis rate.
+const MAX_WINDOW_SAMPLES: usize = 1_048_576;
+const MAX_WINDOW_OVERLAP: usize = 256;
+
 /// Timing of the analysis frames.
 ///
 /// The default is a 30 ms measurement window advanced by a 10 ms hop, matching
@@ -90,9 +94,9 @@ fn usize_to_i128(value: usize) -> i128 {
     i128::try_from(value).unwrap_or(i128::MAX)
 }
 
-fn duration_to_samples(duration: Rational, sample_rate: u32) -> usize {
-    let frames = duration * Rational::from(i64::from(sample_rate));
-    usize::try_from(frames.round()).unwrap_or(usize::MAX)
+fn duration_to_samples(duration: Rational, sample_rate: u32) -> Option<usize> {
+    let frames = duration.checked_mul(Rational::from(i64::from(sample_rate)))?;
+    usize::try_from(frames.round()).ok()
 }
 
 /// Streaming converter from PCM samples to [`AudioFrame`]s.
@@ -124,8 +128,12 @@ impl FrameAnalyzer {
                 "sample rate must be positive".to_owned(),
             ));
         }
-        let window_samples = duration_to_samples(config.window.0, sample_rate);
-        let hop_samples = duration_to_samples(config.hop.0, sample_rate);
+        let (window_samples, hop_samples) = duration_to_samples(config.window.0, sample_rate)
+            .zip(duration_to_samples(config.hop.0, sample_rate))
+            .filter(|&(window, _)| window <= MAX_WINDOW_SAMPLES)
+            .ok_or_else(|| {
+                AnalysisError::InvalidConfig("frame window or hop is out of range".to_owned())
+            })?;
         if window_samples == 0 || hop_samples == 0 {
             return Err(AnalysisError::InvalidConfig(
                 "frame window and hop must be at least one sample".to_owned(),
@@ -136,12 +144,17 @@ impl FrameAnalyzer {
                 "frame window must be at least as long as the hop".to_owned(),
             ));
         }
+        if window_samples.div_ceil(hop_samples) > MAX_WINDOW_OVERLAP {
+            return Err(AnalysisError::InvalidConfig(
+                "frame window must be at most 256 hops long".to_owned(),
+            ));
+        }
         Ok(Self {
             config,
             sample_rate,
             window_samples,
             hop_samples,
-            buffer: Vec::with_capacity(window_samples + hop_samples),
+            buffer: Vec::new(),
             buffer_start: 0,
             next_hop: 0,
             total_samples: 0,
@@ -300,8 +313,39 @@ mod tests {
         let config = FrameConfig::default();
         assert_eq!(config.window.0, Rational::new(3, 100).unwrap());
         assert_eq!(config.hop.0, Rational::new(1, 100).unwrap());
-        assert_eq!(duration_to_samples(config.window.0, 16_000), 480);
-        assert_eq!(duration_to_samples(config.hop.0, 16_000), 160);
+        assert_eq!(duration_to_samples(config.window.0, 16_000), Some(480));
+        assert_eq!(duration_to_samples(config.hop.0, 16_000), Some(160));
+    }
+
+    #[test]
+    fn rejects_windows_that_cannot_be_buffered() {
+        // A one-second window is 16,000 samples; the large duration cannot
+        // even be multiplied by the rate in the i128 timing representation.
+        let mut config = FrameConfig {
+            window: Seconds(Rational::ONE),
+            ..FrameConfig::default()
+        };
+        assert_eq!(
+            FrameAnalyzer::new(16_000, config).unwrap().window_samples(),
+            16_000
+        );
+        config.window = Seconds(Rational::new(i128::MAX, 1).unwrap());
+        assert!(matches!(
+            FrameAnalyzer::new(16_000, config),
+            Err(AnalysisError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn bounds_the_number_of_windows_covering_each_sample() {
+        // With a one-sample hop, a 256-sample window covers any given
+        // sample at most 256 times, and a 257-sample window exceeds that.
+        let config = |window| FrameConfig {
+            window: Seconds(Rational::new(window, 1000).unwrap()),
+            hop: Seconds(Rational::new(1, 1000).unwrap()),
+        };
+        assert!(FrameAnalyzer::new(1000, config(256)).is_ok());
+        assert!(FrameAnalyzer::new(1000, config(257)).is_err());
     }
 
     #[test]
@@ -351,7 +395,7 @@ mod tests {
         };
         let frames = frames_from_samples(&samples, sample_rate, &config).unwrap();
         assert_eq!(frames.len(), 1);
-        let expected_rms = amplitude_to_dbfs(2.0_f64.sqrt().recip());
+        let expected_rms = -10.0 * 2.0_f64.log10();
         assert!(
             (frames[0].rms_dbfs - expected_rms).abs() < 0.2,
             "{:?}",

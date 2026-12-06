@@ -42,13 +42,14 @@ pub fn export(context: &ExportContext<'_>) -> Result<String, ExportError> {
     // track declares its `kind`.
     let mut video = Vec::new();
     let mut audio = Vec::new();
-    for clip in context.clips() {
+    for clip in context.nle_clips() {
         let clip_name = format!("{} {}", context.source_name(), clip.index + 1);
         let start = rational_time(offset + context.frames(clip.source_start), rate);
         let duration = rational_time(context.frames(clip.record_duration()), rate);
         let source_length = rational_time(source_duration, rate);
         let mut effects = Vec::new();
-        if let Some(speed) = clip.speed {
+        if clip.speed.is_some() {
+            let speed = (clip.source_duration() / clip.record_duration()).to_f64();
             effects.push(json!({
                 "OTIO_SCHEMA": "LinearTimeWarp.1",
                 "name": "jumpcut silent speed",
@@ -84,7 +85,9 @@ pub fn export(context: &ExportContext<'_>) -> Result<String, ExportError> {
             },
             "active_media_reference_key": "DEFAULT_MEDIA",
         });
-        video.push(item.clone());
+        if context.has_video {
+            video.push(item.clone());
+        }
         audio.push(item);
     }
 
@@ -100,6 +103,11 @@ pub fn export(context: &ExportContext<'_>) -> Result<String, ExportError> {
             "source_range": Value::Null,
         })
     };
+    let mut tracks = Vec::new();
+    if context.has_video {
+        tracks.push(track("Video", "Video", video));
+    }
+    tracks.push(track("Audio", "Audio", audio));
     let timeline = json!({
         "OTIO_SCHEMA": "Timeline.1",
         "name": name,
@@ -108,10 +116,7 @@ pub fn export(context: &ExportContext<'_>) -> Result<String, ExportError> {
         "tracks": {
             "OTIO_SCHEMA": "Stack.1",
             "name": "Tracks",
-            "children": [
-                track("Video", "Video", video),
-                track("Audio", "Audio", audio),
-            ],
+            "children": tracks,
             "effects": [],
             "markers": [],
             "metadata": {},

@@ -19,6 +19,66 @@ use jumpcut_core::{
     ThresholdSelection, analyze_file, render,
 };
 
+#[test]
+fn combines_tracks_with_different_start_and_end_times() {
+    if !common::tools_available("combines_tracks_with_different_start_and_end_times") {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let input = directory.path().join("offsets.mka");
+    common::ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=400:sample_rate=16000:duration=1",
+        "-itsoffset",
+        "2",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=500:sample_rate=16000:duration=2",
+        "-map",
+        "0:a",
+        "-map",
+        "1:a",
+        "-c:a",
+        "pcm_s16le",
+        input.to_str().unwrap(),
+    ]);
+    let config = AnalysisConfig::default();
+    let combined = analyze_file(
+        &input,
+        StreamSelection::CombineMax,
+        DecodeOptions::default(),
+        config.clone(),
+    )
+    .unwrap();
+    let late = analyze_file(
+        &input,
+        StreamSelection::Single(1),
+        DecodeOptions::default(),
+        config,
+    )
+    .unwrap();
+    // The host occupies [0,1), the guest [2,4), with a one-second gap.
+    // A full 1/8 amplitude sine is near -21 dBFS. Silence is below -100 dBFS.
+    assert!(combined.frames[50].rms_dbfs > -25.0);
+    assert!(late.frames[50].rms_dbfs < -100.0);
+    assert!(combined.frames[150].rms_dbfs < -100.0);
+    assert!(combined.frames[250].rms_dbfs > -25.0);
+    assert!(late.frames[250].rms_dbfs > -25.0);
+    assert_eq!(combined.frames.len(), 400);
+
+    // The first track's one-second audio stream must be padded through the
+    // guest's two-second retained span. The guest must stay silent during
+    // the first retained span, rather than being pulled forward to t=0.
+    let output = directory.path().join("offsets-cut.mka");
+    render(&input, &output, &combined, &RenderOptions::default()).unwrap();
+    assert!(common::mean_volume(&output, 1, 0.1, 0.5) < -60.0);
+    assert!(common::mean_volume(&output, 1, 1.4, 0.5) > -30.0);
+    assert!(common::mean_volume(&output, 0, 1.4, 0.5) < -60.0);
+}
+
 fn podcast(directory: &Path) -> std::path::PathBuf {
     let host = directory.join("host.wav");
     let guest = directory.join("guest.wav");

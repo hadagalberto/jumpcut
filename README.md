@@ -105,9 +105,9 @@ keep a little air around speech so breaths are not chopped:
 # Preview the adaptive plan first.
 jumpcut live.mp4 --preview --auto --min-silence 0.8s --margin 0.15s,0.25s
 
-# Render frame-accurately (add a hardware encoder if you have one).
+# Render frame-accurately.
 jumpcut live.mp4 -o live-cut.mp4 --auto --min-silence 0.8s \
-  --margin 0.15s,0.25s --hw-encoder h264_nvenc
+  --margin 0.15s,0.25s
 
 # Or export the cut decision for your editor — no re-encode needed.
 jumpcut live.mp4 --auto --min-silence 0.8s --export fcpxml -o live-cut.fcpxml
@@ -119,6 +119,8 @@ jumpcut live.mp4 -o live-cut.mp4 --auto --silent-speed 4
 Frame boundaries snap exactly to the source frame rate read by ffprobe, so
 NTSC rates (`30000/1001`, `24000/1001`, `60000/1001`) do not drift over a long
 stream.
+On a machine with NVIDIA encoding support, add `--hw-encoder h264_nvenc`
+to the render command to select that encoder.
 
 ### Podcasts and multi-microphone audio
 
@@ -157,6 +159,8 @@ Detection is not always right. Force a range in or out with `--keep` and
 `--cut` (repeatable; `START-END` in seconds or `[HH:]MM:SS[.fff]`). A forced
 keep is always kept in full, even when it is shorter than `--min-clip`; a
 forced cut is always removed.
+When the ranges overlap, the cut takes precedence. Video ranges round
+outward to whole source frames.
 
 ```sh
 # Keep a quiet punchline that detection removed, and drop a false start.
@@ -200,9 +204,9 @@ jumpcut interview.mp4 --auto --export premiere -o premiere.xml
 Import the XML with **File → Import** (or drag it into the Project panel).
 jumpcut writes an xmeml v4 sequence with video and audio tracks of `clipitem`s.
 Dimensions come from ffprobe and `ntsc` follows the source frame rate.
-Drop-frame labels are emitted automatically for 29.97/59.94 material; those are
-the only rates SMPTE allows drop-frame counting, so `--drop-frame` is rejected
-elsewhere.
+Drop-frame follows the source label when one is present and defaults on for
+exact multiples of `30000/1001` fps. Use `--drop-frame` to force it at
+a compatible rate.
 
 ### Final Cut Pro
 
@@ -233,8 +237,8 @@ jumpcut input.mp4 --export concat -o cut.ffconcat
 jumpcut input.mp4 --export json -o cut.json
 
 # Machine-readable full analysis (per-frame loudness, thresholds, plan).
-# `jumpcut analyze input.mp4 --auto --json` is the same.
 jumpcut input.mp4 --auto --json > analysis.json
+jumpcut analyze input.mp4 --auto --json > analysis-from-subcommand.json
 
 # Compact analysis: exact durations and segments without per-frame samples.
 jumpcut input.mp4 --auto --json --compact > analysis-summary.json
@@ -313,9 +317,19 @@ Windows and macOS with ffmpeg installed.
 - `render`: chooses a `filter_complex` graph for small plans (and any
   silent-speed retime) or a concat-demuxer join for large ones; supports
   `--copy` with a keyframe-imprecision warning and encoder passthrough.
+
 - `export`: FCPXML 1.10, Premiere xmeml v4, CMX3600 EDL (drop-frame), OTIO JSON,
   ffmpeg concat lists and machine-readable timeline JSON.
 - `preview`: terminal summary with an ASCII loudness sparkline.
+
+Measurement windows can hold up to 1,048,576 samples and span up to 256 hops.
+File analysis supports up to 4,000,000 measurement frames, about 11 hours at
+the default hop. Increase `--hop` for longer recordings. Full analysis streams
+JSON to stdout while holding the measurement frames in memory.
+
+Video source edits cover the whole-frame portion of the media. The exact
+source duration remains available in JSON. NLE exports round retimed clips
+to the record frame grid. A concat list carries speeds in comments.
 
 See [README.pt-BR.md](README.pt-BR.md) for Portuguese documentation,
 [CHANGELOG.md](CHANGELOG.md) for release notes and

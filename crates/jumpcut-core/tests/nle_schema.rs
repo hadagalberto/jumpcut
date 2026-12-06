@@ -1314,6 +1314,99 @@ fn fcpxml_time(text: &str) -> (i128, i128) {
     }
 }
 
+#[test]
+fn retimed_nle_exports_keep_whole_frames_and_map_the_original_source() {
+    let frame = |count| Rational::new(count, 30).unwrap();
+    let span = |first, last| jumpcut_core::TimeSpan {
+        start: frame(first),
+        end: frame(last),
+    };
+    let cfg = AnalysisConfig {
+        frame_rate: Some(FrameRate::FPS_30),
+        ..AnalysisConfig::default()
+    };
+    let mut analysis = jumpcut_core::analyze_frames(&[], &cfg, frame(60), 16_000).unwrap();
+    analysis.plan.edits = vec![
+        jumpcut_core::Edit::Keep { span: span(0, 30) },
+        jumpcut_core::Edit::SpeedUp {
+            span: span(30, 37),
+            speed: 3.0,
+        },
+        jumpcut_core::Edit::Keep { span: span(37, 60) },
+    ];
+    let context = ExportContext::new(std::path::Path::new("/media/fixture.wav"), &analysis)
+        .with_has_video(false);
+    // Apple's timing attributes require whole frames, and timept maps
+    // adjusted local clip time (time) to original media time (value).
+    // https://developer.apple.com/documentation/professional-video-applications/timing-attributes
+    // https://developer.apple.com/documentation/professional-video-applications/timemap
+    // Seven source frames at 3x round to two record frames. The endpoint
+    // is thus (32/30 s -> 37/30 s), and the sequence is 30 + 2 + 23 frames.
+    let xml = export(&context, ExportFormat::Fcpxml).unwrap();
+    assert_eq!(validate_fcpxml(&xml), Vec::<String>::new());
+    let xml = parse_xml(&xml);
+    let node = |tag: &str| {
+        xml.descendants()
+            .find(|node| node.has_tag_name(tag))
+            .unwrap()
+    };
+    assert_eq!(node("asset").attribute("hasVideo"), Some("0"));
+    assert_eq!(node("sequence").attribute("duration"), Some("11/6s"));
+    let points: Vec<_> = xml
+        .descendants()
+        .filter(|node| node.has_tag_name("timept"))
+        .map(|node| {
+            (
+                node.attribute("time").unwrap(),
+                node.attribute("value").unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(points, [("1/1s", "1/1s"), ("16/15s", "37/30s")]);
+
+    // Apple xmeml defines graphdict positions in clip-local frames and values
+    // in source-media frames.
+    // https://developer.apple.com/library/archive/documentation/AppleApplications/Reference/FinalCutPro_XML/Topics/Topics.html
+    let xml = export(&context, ExportFormat::Premiere).unwrap();
+    let xml = parse_xml(&xml);
+    assert!(!xml.descendants().any(|node| node.has_tag_name("video")));
+    let keyframes = xml
+        .descendants()
+        .filter(|node| node.has_tag_name("keyframe"));
+    let points: Vec<_> = keyframes
+        .map(|node| {
+            (
+                text(child(node, "when").unwrap()),
+                text(child(node, "value").unwrap()),
+            )
+        })
+        .collect();
+    assert_eq!(points, [("0", "30"), ("2", "37")]);
+
+    let otio = export(&context, ExportFormat::Otio).unwrap();
+    let json: Value = serde_json::from_str(&otio).unwrap();
+    let tracks = json["tracks"]["children"].as_array().unwrap();
+    assert_eq!(tracks.len(), 1);
+    assert_eq!(tracks[0]["kind"], "Audio");
+    // OTIO's LinearTimeWarp affects playback without changing the item's
+    // duration. The two-frame item therefore plays seven frames at 3.5x.
+    // https://github.com/AcademySoftwareFoundation/OpenTimelineIO/blob/main/docs/tutorials/otio-serialized-schema.md
+    assert_eq!(
+        tracks[0]["children"][1]["source_range"]["duration"]["value"],
+        2
+    );
+    assert_eq!(tracks[0]["children"][1]["effects"][0]["time_scalar"], 3.5);
+
+    // CMX 3600 M2 speed is specified in frames per second.
+    // https://github.com/AcademySoftwareFoundation/OpenTimelineIO/issues/39
+    let edl = export(&context, ExportFormat::Edl).unwrap();
+    let motion = edl.lines().find(|line| line.starts_with("M2 ")).unwrap();
+    assert_eq!(
+        motion.split_whitespace().collect::<Vec<_>>(),
+        ["M2", "AX", "105.0", "00:00:01:00"]
+    );
+}
+
 /// Whether `num/den` seconds is a whole number of frames at `rate_num/rate_den`.
 const fn is_whole_frames((num, den): (i128, i128), (rate_num, rate_den): (i128, i128)) -> bool {
     (num * rate_num) % (den * rate_den) == 0
@@ -1437,7 +1530,11 @@ const RATES: [(i128, i128); 5] = [
 ];
 
 proptest::proptest! {
-    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+    #![proptest_config(proptest::test_runner::Config {
+        cases: 64,
+        rng_seed: proptest::test_runner::RngSeed::Fixed(202_612),
+        ..proptest::test_runner::Config::default()
+    })]
 
     #[test]
     fn every_fcpxml_time_is_a_whole_frame(

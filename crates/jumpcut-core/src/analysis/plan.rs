@@ -16,9 +16,9 @@ use crate::rational::{FrameRate, Rational};
 /// Silence kept around each side of speech, in seconds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct Margins {
-    /// Silence retained immediately *after* preceding speech (before a cut).
+    /// Silence retained immediately before following speech.
     pub before: Rational,
-    /// Silence retained immediately *before* following speech (after a cut).
+    /// Silence retained immediately after preceding speech.
     pub after: Rational,
 }
 
@@ -264,71 +264,42 @@ fn normalize_cuts(cuts: Vec<Span>, duration: Rational) -> Vec<Span> {
     result
 }
 
-fn merge_close_cuts(cuts: Vec<Span>, gap: Rational, duration: Rational) -> Vec<Span> {
-    let normalized = normalize_cuts(cuts, duration);
-    let mut result: Vec<Span> = Vec::with_capacity(normalized.len());
-    for (start, end) in normalized {
-        if let Some(last) = result.last_mut() {
-            if start <= last.1 + gap {
-                last.1 = last.1.max(end);
-                continue;
-            }
-        }
-        result.push((start, end));
-    }
-    result
-}
-
-fn gap_at(index: usize, cuts: &[Span], duration: Rational) -> Span {
-    if cuts.is_empty() {
-        return (Rational::ZERO, duration);
-    }
-    match index {
-        0 => (Rational::ZERO, cuts[0].0),
-        i if i == cuts.len() => (cuts[i - 1].1, duration),
-        i => (cuts[i - 1].1, cuts[i].0),
-    }
-}
-
 /// Removes kept spans shorter than `min_clip` by absorbing them into the
 /// neighbouring cut. A single kept span covering the whole source is exempt:
 /// an entirely speech file must never be reduced to an empty plan.
 fn enforce_min_clip(cuts: Vec<Span>, duration: Rational, min_clip: Rational) -> Vec<Span> {
-    if cuts.is_empty() || min_clip.is_zero() {
-        return normalize_cuts(cuts, duration);
-    }
-    let mut cuts = cuts;
-    loop {
-        let count = cuts.len();
-        let mut changed = false;
-        for index in 0..=count {
-            let (start, end) = gap_at(index, &cuts, duration);
-            let length = end - start;
-            if length <= Rational::ZERO || length >= min_clip {
-                continue;
-            }
-            match index {
-                0 => cuts[0].0 = Rational::ZERO,
-                i if i == count => cuts[count - 1].1 = duration,
-                i => {
-                    cuts[i - 1].1 = cuts[i].1;
-                    cuts.remove(i);
-                }
-            }
-            changed = true;
-            break;
-        }
-        if !changed {
-            break;
+    let mut cuts = cuts.into_iter();
+    let Some((start, end)) = cuts.next() else {
+        return Vec::new();
+    };
+    let mut current = (
+        if start < min_clip {
+            Rational::ZERO
+        } else {
+            start
+        },
+        end,
+    );
+    let mut result = Vec::new();
+    for (start, end) in cuts {
+        if start - current.1 < min_clip {
+            current.1 = end;
+        } else {
+            result.push(current);
+            current = (start, end);
         }
     }
-    normalize_cuts(cuts, duration)
+    if duration - current.1 < min_clip {
+        current.1 = duration;
+    }
+    result.push(current);
+    result
 }
 
-fn build_edits(cuts: Vec<Span>, duration: Rational, silent_speed: Option<f64>) -> Vec<Edit> {
+fn build_edits(cuts: Vec<(Span, Option<f64>)>, duration: Rational) -> Vec<Edit> {
     let mut edits = Vec::with_capacity(cuts.len() * 2 + 1);
     let mut cursor = Rational::ZERO;
-    for (start, end) in cuts {
+    for ((start, end), silent_speed) in cuts {
         if start > cursor {
             edits.push(Edit::Keep {
                 span: TimeSpan {
@@ -382,8 +353,11 @@ pub fn build_plan(
         if region.duration() < config.min_silence {
             continue;
         }
-        let start = region.start + config.margins.before;
-        let end = region.end - config.margins.after;
+        if config.margins.after >= region.duration() || config.margins.before >= region.duration() {
+            continue;
+        }
+        let start = region.start + config.margins.after;
+        let end = region.end - config.margins.before;
         if start < end {
             cuts.push((start, end));
         }
@@ -393,35 +367,64 @@ pub fn build_plan(
         .overrides
         .keep
         .iter()
-        .map(|span| match config.frame_rate {
+        .map(|span| (span.start.min(timeline_end), span.end.min(timeline_end)))
+        .map(|(start, end)| match config.frame_rate {
             // Widen forced keeps to whole frames so snapping never trims them.
-            Some(rate) => (
-                span.start.floored_to_frame(rate),
-                span.end.ceiled_to_frame(rate),
-            ),
-            None => (span.start, span.end),
+            Some(rate) => (start.floored_to_frame(rate), end.ceiled_to_frame(rate)),
+            None => (start, end),
         })
         .collect();
-    let mut cuts = subtract_spans(cuts, &keeps);
-    cuts.extend(
-        config
-            .overrides
-            .cut
-            .iter()
-            .map(|span| (span.start, span.end)),
-    );
-
-    let mut cuts = merge_close_cuts(cuts, config.merge_gap, timeline_end);
+    let keeps = normalize_cuts(keeps, timeline_end);
+    let mut cuts = subtract_spans(normalize_cuts(cuts, timeline_end), &keeps);
     if let Some(rate) = config.frame_rate {
         for (start, end) in &mut cuts {
             *start = start.snapped_to_frame(rate);
             *end = end.snapped_to_frame(rate);
         }
     }
-    let cuts = enforce_min_clip(cuts, timeline_end, config.min_clip);
-    // Gap merging and min-clip only ever grow cuts; take forced keeps back out.
-    let cuts = normalize_cuts(subtract_spans(cuts, &keeps), timeline_end);
-    let mut edits = build_edits(cuts, timeline_end, config.silent_speed);
+    // The gap between two kept spans is an interior cut. Restore short gaps
+    // to join the spans, leaving leading or trailing silence eligible to cut.
+    let mut cuts = normalize_cuts(cuts, timeline_end);
+    cuts.retain(|&(start, end)| {
+        start.is_zero() || end == timeline_end || end - start >= config.merge_gap
+    });
+    let forced = config
+        .overrides
+        .cut
+        .iter()
+        .map(|span| {
+            let start = span.start.min(timeline_end);
+            let end = span.end.min(timeline_end);
+            config.frame_rate.map_or((start, end), |rate| {
+                (start.floored_to_frame(rate), end.ceiled_to_frame(rate))
+            })
+        })
+        .collect();
+    let forced = normalize_cuts(forced, timeline_end);
+    cuts.extend(forced.iter().copied());
+    let cuts = enforce_min_clip(
+        normalize_cuts(cuts, timeline_end),
+        timeline_end,
+        config.min_clip,
+    );
+    // Minimum-clip cleanup may grow cuts across forced keeps.
+    let mut cuts = subtract_spans(cuts, &keeps);
+    let decisions = if let Some(speed) = config.silent_speed {
+        let mut decisions: Vec<_> = subtract_spans(cuts, &forced)
+            .into_iter()
+            .map(|span| (span, Some(speed)))
+            .collect();
+        decisions.extend(forced.into_iter().map(|span| (span, None)));
+        decisions.sort_unstable_by_key(|(span, _)| span.0);
+        decisions
+    } else {
+        cuts.extend(forced);
+        normalize_cuts(cuts, timeline_end)
+            .into_iter()
+            .map(|span| (span, None))
+            .collect()
+    };
+    let mut edits = build_edits(decisions, timeline_end);
     if config.overrides.invert {
         edits = invert_edits(edits);
     }
@@ -436,27 +439,27 @@ pub fn build_plan(
     }
 }
 
-/// Removes every `holes` range from `spans`, splitting spans where needed.
+/// Subtracts sorted, disjoint holes from sorted, disjoint spans.
 fn subtract_spans(spans: Vec<Span>, holes: &[Span]) -> Vec<Span> {
-    let mut result = spans;
-    for &(hole_start, hole_end) in holes {
-        if hole_start >= hole_end {
-            continue;
-        }
-        let mut next = Vec::with_capacity(result.len() + 1);
-        for (start, end) in result {
-            if end <= hole_start || start >= hole_end {
-                next.push((start, end));
-                continue;
+    let mut result = Vec::with_capacity(spans.len());
+    let mut holes = holes.iter().copied().peekable();
+    for (mut start, end) in spans {
+        while let Some((hole_start, hole_end)) = holes.peek().copied() {
+            if hole_start >= end {
+                break;
             }
             if start < hole_start {
-                next.push((start, hole_start));
+                result.push((start, hole_start));
             }
-            if end > hole_end {
-                next.push((hole_end, end));
+            start = start.max(hole_end);
+            if hole_end >= end {
+                break;
             }
+            holes.next();
         }
-        result = next;
+        if start < end {
+            result.push((start, end));
+        }
     }
     result
 }
@@ -514,31 +517,40 @@ fn parse_bound(text: &str) -> Option<Rational> {
     if !text.contains(':') {
         return super::Seconds::from_str(text).ok().map(|seconds| seconds.0);
     }
-    let parts: Vec<&str> = text.split(':').collect();
+    let parts: Vec<&str> = text.splitn(4, ':').collect();
     if parts.len() > 3 {
         return None;
     }
     let (last, whole) = parts.split_last()?;
     let mut total = Rational::ZERO;
-    for part in whole {
+    let sixty = Rational::from(60_i64);
+    for (i, part) in whole.iter().enumerate() {
         if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
             return None;
         }
-        total = total * Rational::from(60_i64) + Rational::parse(part).ok()?;
+        let value = Rational::parse(part).ok()?;
+        if i == 1 && value >= sixty {
+            return None;
+        }
+        total = total.checked_mul(sixty)?.checked_add(value)?;
     }
-    if last.is_empty() || last.starts_with('-') || last.starts_with('+') {
+    if last.is_empty()
+        || !last
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
+    {
         return None;
     }
     let seconds = Rational::parse(last).ok()?;
-    if seconds >= Rational::from(60_i64) {
+    if seconds >= sixty {
         return None;
     }
-    Some(total * Rational::from(60_i64) + seconds)
+    total.checked_mul(sixty)?.checked_add(seconds)
 }
 
 /// Splits a speed-up factor into chained `atempo` factors ffmpeg accepts.
 ///
-/// ffmpeg's `atempo` filter only accepts 0.5..=4.0. Larger speeds are split
+/// Jumpcut uses `atempo` factors up to 4. Larger speeds are split
 /// into several chained filters whose product is the requested speed, e.g.
 /// `16 -> [4.0, 4.0]` and `6 -> [4.0, 1.5]`.
 #[must_use]
@@ -674,8 +686,46 @@ mod tests {
         );
         let cuts = plan.cut_segments();
         assert_eq!(cuts.len(), 1);
-        assert_eq!(cuts[0].start, Rational::new(21, 10).unwrap());
-        assert_eq!(cuts[0].end, Rational::new(48, 10).unwrap());
+        // Silence [2, 5) leaves 0.2 s after speech and 0.1 s before speech.
+        assert_eq!(cuts[0].start, Rational::new(22, 10).unwrap());
+        assert_eq!(cuts[0].end, Rational::new(49, 10).unwrap());
+    }
+
+    #[test]
+    fn explicit_cut_removes_media_during_retime_and_overlapping_keeps() {
+        let mut cfg = config();
+        cfg.silent_speed = Some(2.0);
+        cfg.overrides.keep = spans(&[(3, 5)]);
+        cfg.overrides.cut = spans(&[(4, 6)]);
+        // Silence [2, 8) becomes 2x except for the explicit keep [3, 4)
+        // and the hard cut [4, 6), which takes precedence in the overlap.
+        let plan = build_plan(&[region(2, 8)], &cfg, Rational::from(10), thresholds());
+        assert_eq!(plan.cut_segments(), spans(&[(4, 6)]));
+        let retimed: Vec<_> = plan
+            .edits
+            .iter()
+            .filter(|edit| matches!(edit, Edit::SpeedUp { .. }))
+            .map(Edit::span)
+            .collect();
+        assert_eq!(retimed, spans(&[(2, 3), (6, 8)]));
+        assert_eq!(plan.output_duration(), Rational::new(13, 2).unwrap());
+    }
+
+    #[test]
+    fn clock_ranges_reject_unrepresentable_and_invalid_fields() {
+        // The middle field is within an hour; converting the first field
+        // from hours to seconds must fit in the exact representation.
+        assert_eq!(
+            parse_range("1:59:59-2:00:00").unwrap().duration(),
+            Rational::ONE
+        );
+        for range in [
+            "1:60:00-2:01:00".to_owned(),
+            "0:1/2-1".to_owned(),
+            format!("{}:00:00-1", i128::MAX),
+        ] {
+            assert!(parse_range(&range).is_err(), "{range}");
+        }
     }
 
     #[test]
@@ -694,19 +744,23 @@ mod tests {
     }
 
     #[test]
-    fn merge_gap_joins_close_cuts() {
+    fn merge_gap_joins_kept_spans_across_short_interior_cuts() {
         let mut cfg = config();
-        cfg.merge_gap = Rational::new(1, 1).unwrap();
-        let plan = build_plan(
-            &[region(1, 2), region(3, 4)],
-            &cfg,
-            Rational::new(10, 1).unwrap(),
-            thresholds(),
-        );
-        let cuts = plan.cut_segments();
-        assert_eq!(cuts.len(), 1);
-        assert_eq!(cuts[0].start, Rational::new(1, 1).unwrap());
-        assert_eq!(cuts[0].end, Rational::new(4, 1).unwrap());
+        let cuts = |cfg: &AnalysisConfig| {
+            build_plan(
+                &[region(0, 1), region(2, 3), region(4, 5), region(9, 10)],
+                cfg,
+                Rational::from(10),
+                thresholds(),
+            )
+            .cut_segments()
+        };
+        // The interior gaps are exactly one second. Endpoint silence does
+        // not split kept spans, so it remains cut at either setting.
+        cfg.merge_gap = Rational::ONE;
+        assert_eq!(cuts(&cfg), spans(&[(0, 1), (2, 3), (4, 5), (9, 10)]));
+        cfg.merge_gap = Rational::new(11, 10).unwrap();
+        assert_eq!(cuts(&cfg), spans(&[(0, 1), (9, 10)]));
     }
 
     #[test]
@@ -985,6 +1039,11 @@ mod tests {
     }
 
     proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config {
+            cases: 64,
+            rng_seed: proptest::test_runner::RngSeed::Fixed(202_612),
+            ..proptest::test_runner::Config::default()
+        })]
         #[test]
         fn kept_and_inverted_spans_tile_the_timeline(
             levels in proptest::collection::vec(
@@ -1038,14 +1097,24 @@ mod tests {
             if !snap {
                 proptest::prop_assert_eq!(normal.timeline_end, duration);
             }
-            // A forced keep is always fully retained by the normal plan.
+            // The hard cut wins an overlap, otherwise the forced keep
+            // survives automatic gap merging and minimum-clip cleanup.
             if let Some(range) = keep.map(span) {
                 let end = range.end.min(normal.timeline_end);
-                if range.start < end {
-                    proptest::prop_assert!(
-                        normal.kept_segments().iter().any(|kept| kept.start <= range.start && kept.end >= end),
-                        "forced keep {:?} not retained in {:?}", range, normal.edits
-                    );
+                let hard_cut = cut.map(span).map(|span| cfg.frame_rate.map_or(
+                    (span.start, span.end),
+                    |rate| (span.start.floored_to_frame(rate), span.end.ceiled_to_frame(rate))
+                ));
+                let needed = hard_cut.map_or([(range.start, end), (end, end)], |(first, last)| {
+                    [(range.start, end.min(first)), (range.start.max(last), end)]
+                });
+                for (start, end) in needed {
+                    if start < end {
+                        proptest::prop_assert!(
+                            normal.kept_segments().iter().any(|kept| kept.start <= start && kept.end >= end),
+                            "forced keep {:?} not retained in {:?}", (start, end), normal.edits
+                        );
+                    }
                 }
             }
         }

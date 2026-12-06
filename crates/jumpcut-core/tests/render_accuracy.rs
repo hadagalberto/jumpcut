@@ -191,3 +191,55 @@ fn progress_reports_every_segment_and_completes() {
         );
     }
 }
+
+#[test]
+fn failed_render_preserves_existing_content_and_copy_cannot_replace_its_source() {
+    if !common::tools_available(
+        "failed_render_preserves_existing_content_and_copy_cannot_replace_its_source",
+    ) {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let input = directory.path().join("source.mp4");
+    let output = directory.path().join("existing.mp4");
+    common::ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=size=32x32:rate=25:duration=1",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=duration=1",
+        "-c:v",
+        "libx264",
+        "-c:a",
+        "aac",
+        input.to_str().unwrap(),
+    ]);
+    let analysis = analyze_file(
+        &input,
+        StreamSelection::Single(0),
+        DecodeOptions::default(),
+        AnalysisConfig::default(),
+    )
+    .unwrap();
+    let old_content = b"an existing synthetic file";
+    std::fs::write(&output, old_content).unwrap();
+    let invalid = RenderOptions {
+        encoder: Some("jumpcut-nonexistent-encoder".to_owned()),
+        ..RenderOptions::default()
+    };
+    assert!(render(&input, &output, &analysis, &invalid).is_err());
+    assert_eq!(std::fs::read(&output).unwrap(), old_content);
+    let original = std::fs::read(&input).unwrap();
+    let copy = RenderOptions {
+        copy: true,
+        ..RenderOptions::default()
+    };
+    // FFmpeg receives a concat file, so without Jumpcut's check the input
+    // appears to be different from the output.
+    let error = render(&input, &input, &analysis, &copy).unwrap_err();
+    assert!(error.to_string().contains("same file"));
+    assert_eq!(std::fs::read(&input).unwrap(), original);
+}

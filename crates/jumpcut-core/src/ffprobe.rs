@@ -8,6 +8,7 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::process::{METADATA_LIMIT, capture};
 use crate::rational::{FrameRate, Rational};
 use crate::timecode::Timecode;
 use crate::tool;
@@ -213,13 +214,23 @@ struct RawStream {
     sample_rate: Option<String>,
     channels: Option<u16>,
     duration: Option<String>,
+    duration_ts: Option<i64>,
+    time_base: Option<String>,
     nb_frames: Option<String>,
     color_space: Option<String>,
     color_primaries: Option<String>,
     color_transfer: Option<String>,
     field_order: Option<String>,
     #[serde(default)]
+    disposition: RawDisposition,
+    #[serde(default)]
     tags: RawTags,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawDisposition {
+    #[serde(default)]
+    attached_pic: u8,
 }
 
 #[derive(Debug, Deserialize)]
@@ -240,6 +251,15 @@ fn parse_duration(raw: Option<&String>) -> Option<Rational> {
     raw.and_then(|text| Rational::parse(text).ok())
 }
 
+fn stream_duration(stream: &RawStream) -> Option<Rational> {
+    stream
+        .duration_ts
+        .zip(parse_duration(stream.time_base.as_ref()))
+        .and_then(|(ticks, base)| base.checked_mul(Rational::from(ticks)))
+        .filter(|time| !time.is_negative())
+        .or_else(|| parse_duration(stream.duration.as_ref()).filter(|time| !time.is_negative()))
+}
+
 fn parse_rate(stream: &RawStream) -> Option<FrameRate> {
     [&stream.avg_frame_rate, &stream.r_frame_rate]
         .into_iter()
@@ -256,13 +276,13 @@ fn convert(tool_output: RawProbe, path: &Path) -> MediaInfo {
     let mut video = None;
     let mut audio = Vec::new();
     let mut subtitle_count = 0_usize;
-    let mut stream_timecode: Option<String> = None;
+    let mut stream_timecodes = Vec::new();
     for stream in streams {
-        if stream_timecode.is_none() {
-            stream_timecode = non_empty(stream.tags.timecode.as_ref());
+        if let Some(label) = non_empty(stream.tags.timecode.as_ref()) {
+            stream_timecodes.push(label);
         }
         match stream.codec_type.as_deref() {
-            Some("video") if video.is_none() => {
+            Some("video") if video.is_none() && stream.disposition.attached_pic == 0 => {
                 video = Some(VideoStream {
                     index: stream.index,
                     codec: stream
@@ -272,7 +292,7 @@ fn convert(tool_output: RawProbe, path: &Path) -> MediaInfo {
                     width: stream.width.unwrap_or(0),
                     height: stream.height.unwrap_or(0),
                     frame_rate: parse_rate(&stream),
-                    duration: parse_duration(stream.duration.as_ref()),
+                    duration: stream_duration(&stream),
                     nb_frames: stream.nb_frames.and_then(|text| text.parse().ok()),
                     color_space: stream.color_space,
                     color_primaries: stream.color_primaries,
@@ -293,7 +313,7 @@ fn convert(tool_output: RawProbe, path: &Path) -> MediaInfo {
                         .and_then(|text| text.parse().ok())
                         .unwrap_or(0),
                     channels: stream.channels.unwrap_or(0),
-                    duration: parse_duration(stream.duration.as_ref()),
+                    duration: stream_duration(&stream),
                     language: non_empty(stream.tags.language.as_ref()),
                     title: non_empty(stream.tags.title.as_ref()),
                 });
@@ -304,27 +324,29 @@ fn convert(tool_output: RawProbe, path: &Path) -> MediaInfo {
     }
     // A container-level timecode (QuickTime `tmcd` is usually a data stream,
     // so its tag wins below) is the fallback when no stream declares one.
-    let timecode_text = stream_timecode.or_else(|| non_empty(format.tags.timecode.as_ref()));
     let rate = video
         .as_ref()
         .and_then(|video| video.frame_rate)
         .unwrap_or(FrameRate::FPS_30);
-    let start_timecode = timecode_text.and_then(|label| {
-        // SMPTE 12M: a `;` (or `.`) before the frame field marks drop-frame
-        // counting. Drop-frame is only defined for NTSC rates; a `;` label on
-        // any other rate is read as non-drop rather than rejected.
-        let drop_frame =
-            (label.contains(';') || label.contains('.')) && rate.drop_frames_per_minute().is_some();
-        let normalized = label.replace('.', ";");
-        Timecode::parse(&normalized, rate, drop_frame)
-            .ok()
-            .map(|timecode| StartTimecode {
-                frames: timecode.frames(),
-                frame_rate: rate,
-                drop_frame,
-                label,
-            })
-    });
+    let start_timecode = stream_timecodes
+        .into_iter()
+        .chain(non_empty(format.tags.timecode.as_ref()))
+        .find_map(|label| {
+            // SMPTE 12M: a `;` (or `.`) before the frame field marks drop-frame
+            // counting. Drop-frame is only defined for NTSC rates; a `;` label on
+            // any other rate is read as non-drop rather than rejected.
+            let drop_frame = (label.contains(';') || label.contains('.'))
+                && rate.drop_frames_per_minute().is_some();
+            let normalized = label.replace('.', ";");
+            Timecode::parse(&normalized, rate, drop_frame)
+                .ok()
+                .map(|timecode| StartTimecode {
+                    frames: timecode.frames(),
+                    frame_rate: rate,
+                    drop_frame,
+                    label,
+                })
+        });
     let chapters = chapters
         .into_iter()
         .filter_map(|chapter| {
@@ -335,15 +357,42 @@ fn convert(tool_output: RawProbe, path: &Path) -> MediaInfo {
             })
         })
         .collect();
+    let duration = reconcile_duration(format.duration.as_ref(), video.as_ref(), &audio);
     MediaInfo {
         path: path.to_path_buf(),
-        duration: parse_duration(format.duration.as_ref()),
+        duration,
         format_name: format.format_name,
         video,
         audio,
         subtitle_count,
         start_timecode,
         chapters,
+    }
+}
+
+fn reconcile_duration(
+    duration: Option<&String>,
+    video: Option<&VideoStream>,
+    audio: &[AudioStream],
+) -> Option<Rational> {
+    let duration = parse_duration(duration).filter(|time| !time.is_negative());
+    let stream_end = video
+        .and_then(|stream| stream.duration)
+        .into_iter()
+        .chain(audio.iter().filter_map(|stream| stream.duration))
+        .max();
+    // ffprobe serializes format duration at microsecond precision. Recover
+    // the exact boundary when the longest stream agrees within that unit.
+    let one_us = Rational::new(1, 1_000_000).expect("constant fraction");
+    match (duration, stream_end) {
+        (Some(approx), Some(exact))
+            if approx
+                .checked_sub(exact)
+                .is_some_and(|delta| delta.abs() <= one_us) =>
+        {
+            Some(exact)
+        }
+        (duration, stream_end) => duration.or(stream_end),
     }
 }
 
@@ -363,44 +412,116 @@ fn probe_with_tool(tool: &OsStr, path: &Path) -> Result<MediaInfo, ProbeError> {
     if !path.is_file() {
         return Err(ProbeError::InputNotFound(path.to_path_buf()));
     }
-    if tool::find(&tool_name).is_none() {
-        return Err(ProbeError::ToolMissing { tool: tool_name });
-    }
-    let output = Command::new(tool)
-        .args([
-            "-v",
-            "error",
-            "-print_format",
-            "json",
-            "-show_format",
-            "-show_streams",
-            "-show_chapters",
-        ])
-        .arg(path)
-        .output()
-        .map_err(|source| match source.kind() {
-            io::ErrorKind::NotFound => ProbeError::ToolMissing {
-                tool: tool_name.clone(),
-            },
-            _ => ProbeError::Spawn {
-                tool: tool_name.clone(),
-                source,
-            },
-        })?;
+    let executable = tool::find(&tool_name).ok_or_else(|| ProbeError::ToolMissing {
+        tool: tool_name.clone(),
+    })?;
+    let spawn_error = |source: io::Error| match source.kind() {
+        io::ErrorKind::NotFound => ProbeError::ToolMissing {
+            tool: tool_name.clone(),
+        },
+        io::ErrorKind::TimedOut => ProbeError::CommandFailed {
+            tool: tool_name.clone(),
+            status: "a timeout".to_owned(),
+            stderr: source.to_string(),
+        },
+        _ => ProbeError::Spawn {
+            tool: tool_name.clone(),
+            source,
+        },
+    };
+    let output = capture(
+        Command::new(executable)
+            .args([
+                "-v",
+                "error",
+                "-print_format",
+                "json",
+                "-show_format",
+                "-show_streams",
+                "-show_chapters",
+                "-protocol_whitelist",
+                "file",
+                "-i",
+            ])
+            .arg(std::path::absolute(path).map_err(spawn_error)?),
+        std::time::Duration::from_secs(30),
+        METADATA_LIMIT,
+    )
+    .map_err(spawn_error)?;
     if !output.status.success() {
         return Err(ProbeError::CommandFailed {
             tool: tool_name,
             status: output.status.to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr.bytes)
+                .trim()
+                .to_owned(),
         });
     }
-    let raw: RawProbe = serde_json::from_slice(&output.stdout)?;
+    if output.stdout.truncated {
+        return Err(ProbeError::InvalidMetadata(
+            "ffprobe JSON exceeds 8 MiB".to_owned(),
+        ));
+    }
+    let raw: RawProbe = serde_json::from_slice(&output.stdout.bytes)?;
     Ok(convert(raw, path))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duration_ticks_preserve_the_last_ntsc_frame() {
+        // AVStream.duration is in units of time_base:
+        // https://ffmpeg.org/doxygen/8.1/structAVStream.html
+        // Two ticks of 1001/30000 s give 1001/15000 s; 0.066733 s
+        // from the format field is just below the second frame boundary.
+        let input = r#"{
+            "format": {"duration":"0.066733"},
+            "streams": [{"index":0,"codec_type":"video","avg_frame_rate":"30000/1001",
+                         "time_base":"1001/30000","duration_ts":2,"duration":"0.066733"}]
+        }"#;
+        let info = convert(
+            serde_json::from_str(input).unwrap(),
+            Path::new("synthetic.mov"),
+        );
+        let expected = Rational::new(1001, 15_000).unwrap();
+        assert_eq!(info.duration, Some(expected));
+        assert_eq!(info.video.unwrap().duration, Some(expected));
+    }
+
+    #[test]
+    fn attached_artwork_is_not_a_timed_video_stream() {
+        // The FFmpeg "V" stream specifier excludes attached pictures.
+        // https://ffmpeg.org/ffmpeg.html#Stream-specifiers
+        let input = r#"{
+            "streams":[{"index":0,"codec_type":"video","codec_name":"png",
+                         "disposition":{"attached_pic":1}},
+                       {"index":1,"codec_type":"audio","codec_name":"mp3",
+                         "sample_rate":"48000"}]
+        }"#;
+        let info = convert(serde_json::from_str(input).unwrap(), Path::new("album.mp3"));
+        assert!(info.video.is_none());
+        assert_eq!(info.audio[0].index, 1);
+    }
+
+    #[test]
+    fn invalid_stream_timecode_does_not_hide_valid_container_timecode() {
+        let input = r#"{
+            "format": {"tags":{"timecode":"01:00:00:00"}},
+            "streams":[{"index":0,"codec_type":"video","avg_frame_rate":"25/1",
+                         "tags":{"timecode":"00:00:00:99"}}]
+        }"#;
+        let info = convert(
+            serde_json::from_str(input).unwrap(),
+            Path::new("camera.mov"),
+        );
+        // At 25 fps the first frame at hour one is 25 * 3600. Frame 99
+        // cannot occur within a second on the same timeline.
+        let start = info.start_timecode.unwrap();
+        assert_eq!(start.label, "01:00:00:00");
+        assert_eq!(start.frames, 90_000);
+    }
 
     const SAMPLE: &str = r#"{
         "format": {
@@ -567,23 +688,24 @@ mod tests {
         }
         let directory = tempfile::tempdir().unwrap();
         let wav = directory.path().join("tone.wav");
-        let status = Command::new("ffmpeg")
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-nostdin",
-                "-f",
-                "lavfi",
-                "-i",
-                "sine=frequency=440:sample_rate=44100:duration=1",
-                "-ac",
-                "1",
-                "-y",
-            ])
-            .arg(&wav)
-            .status()
-            .unwrap();
+        let status = crate::process::test_status(
+            Command::new("ffmpeg")
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-nostdin",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:sample_rate=44100:duration=1",
+                    "-ac",
+                    "1",
+                    "-y",
+                ])
+                .arg(&wav),
+        )
+        .unwrap();
         assert!(status.success());
         let info = probe_file(&wav).unwrap();
         assert_eq!(info.audio.len(), 1);

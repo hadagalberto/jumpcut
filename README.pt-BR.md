@@ -108,9 +108,9 @@ sala e preserve um pouco de ar ao redor da fala para não cortar respirações:
 # Pré-visualize o plano adaptativo primeiro.
 jumpcut live.mp4 --preview --auto --min-silence 0.8s --margin 0.15s,0.25s
 
-# Renderize com precisão de frame (adicione um encoder de hardware se tiver).
+# Renderize com precisão de frame.
 jumpcut live.mp4 -o live-corte.mp4 --auto --min-silence 0.8s \
-  --margin 0.15s,0.25s --hw-encoder h264_nvenc
+  --margin 0.15s,0.25s
 
 # Ou exporte a decisão para o editor — sem re-codificação.
 jumpcut live.mp4 --auto --min-silence 0.8s --export fcpxml -o live-corte.fcpxml
@@ -122,6 +122,8 @@ jumpcut live.mp4 -o live-corte.mp4 --auto --silent-speed 4
 As fronteiras são ajustadas exatamente à taxa de frames lida pelo ffprobe, então
 taxas NTSC (`30000/1001`, `24000/1001`, `60000/1001`) não acumulam desvio em
 uma transmissão longa.
+Em uma máquina com suporte à codificação NVIDIA, adicione
+`--hw-encoder h264_nvenc` ao comando de renderização para usar esse encoder.
 
 ### Podcasts e áudio com múltiplos microfones
 
@@ -161,6 +163,8 @@ A detecção nem sempre acerta. Force um trecho a ficar ou a sair com `--keep`
 e `--cut` (repetíveis; `INÍCIO-FIM` em segundos ou `[HH:]MM:SS[.fff]`). Um
 trecho mantido à força é sempre mantido por inteiro, mesmo mais curto que
 `--min-clip`; um trecho cortado à força é sempre removido.
+Em caso de sobreposição, o corte tem prioridade. Em vídeos, os limites
+dos trechos são expandidos até os frames inteiros da fonte.
 
 ```sh
 # Mantém uma frase baixa que a detecção removeu e corta um início em falso.
@@ -205,8 +209,8 @@ jumpcut entrevista.mp4 --auto --export premiere -o premiere.xml
 Importe o XML com **Arquivo → Importar** (ou arraste para o painel Projeto). O
 jumpcut gera uma sequência xmeml v4 com trilhas de vídeo e áudio de
 `clipitem`s. As dimensões vêm do ffprobe e `ntsc` segue a taxa de quadros da
-fonte. Rótulos drop-frame são emitidos automaticamente para 29.97/59.94, as
-únicas taxas em que SMPTE permite contagem drop-frame; `--drop-frame` é
+fonte. O modo drop-frame segue o timecode da fonte quando presente e é
+ativado por padrão em múltiplos exatos de `30000/1001` fps. `--drop-frame` é
 rejeitado nas demais.
 
 ### Final Cut Pro
@@ -240,6 +244,7 @@ jumpcut input.mp4 --export json -o corte.json
 
 # Análise completa em JSON (loudness por frame, limiares e plano).
 jumpcut input.mp4 --auto --json > analise.json
+jumpcut analyze input.mp4 --auto --json > analise-subcomando.json
 
 # Análise compacta: durações e segmentos exatos, sem amostras por frame.
 jumpcut input.mp4 --auto --json --compact > analise-resumo.json
@@ -321,6 +326,16 @@ testes em Ubuntu, Windows e macOS com ffmpeg instalado.
 - `export`: FCPXML 1.10, xmeml v4 do Premiere, EDL CMX3600 (drop-frame), OTIO
   JSON, listas de concatenação ffmpeg e JSON legível por máquina.
 - `preview`: resumo no terminal com sparkline ASCII de loudness.
+
+As janelas de medição aceitam até 1.048.576 amostras e 256 hops. A análise
+de arquivos aceita até 4.000.000 de frames de medição, cerca de 11 horas com
+o hop padrão. Aumente `--hop` para gravações mais longas. A análise completa
+mantém os frames de medição na memória e escreve o JSON conforme o serializa.
+
+Os cortes de vídeo cobrem a parte da fonte composta por frames inteiros.
+A duração exata da fonte continua disponível no JSON. As exportações para
+editores arredondam a duração de trechos acelerados à grade de frames da
+timeline. As listas concat registram a velocidade em comentários.
 
 Veja [README.md](README.md) para a documentação em inglês,
 [CHANGELOG.md](CHANGELOG.md) para as notas de versão e

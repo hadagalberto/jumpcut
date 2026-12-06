@@ -271,6 +271,28 @@ impl<'a> ExportContext<'a> {
         clips
     }
 
+    /// Project the exact edit durations onto an NLE record frame grid.
+    /// Carry rounding in the cumulative cursor and retain at least one
+    /// frame for each nonempty sped-up source span.
+    fn nle_clips(&self) -> Vec<TimelineClip> {
+        let mut clips = self.clips();
+        let mut cursor = Rational::ZERO;
+        for clip in &mut clips {
+            let duration = if clip.speed.is_some() {
+                (clip.record_end.snapped_to_frame(self.frame_rate) - cursor).clamp(
+                    self.frame_duration(),
+                    clip.source_duration().max(self.frame_duration()),
+                )
+            } else {
+                clip.record_duration()
+            };
+            clip.record_start = cursor;
+            cursor += duration;
+            clip.record_end = cursor;
+        }
+        clips
+    }
+
     /// File name of the referenced media, or `input` when unavailable.
     #[must_use]
     pub fn source_name(&self) -> String {
@@ -333,6 +355,10 @@ pub fn xml_escape(text: &str) -> String {
             '>' => escaped.push_str("&gt;"),
             '"' => escaped.push_str("&quot;"),
             '\'' => escaped.push_str("&apos;"),
+            '\t' => escaped.push_str("&#x9;"),
+            '\n' => escaped.push_str("&#xA;"),
+            '\r' => escaped.push_str("&#xD;"),
+            '\u{0}'..='\u{1F}' | '\u{FFFE}' | '\u{FFFF}' => escaped.push('\u{FFFD}'),
             _ => escaped.push(character),
         }
     }
@@ -357,14 +383,33 @@ pub fn absolute_path(path: &Path) -> PathBuf {
 #[must_use]
 pub fn file_url(path: &Path) -> String {
     let absolute = absolute_path(path);
+    #[cfg(windows)]
     let text = absolute.to_string_lossy().replace('\\', "/");
-    let with_root = if text.starts_with('/') {
-        text
-    } else {
-        format!("/{text}")
-    };
+    #[cfg(windows)]
+    let text = text.strip_prefix("//?/UNC/").map_or_else(
+        || text.strip_prefix("//?/").unwrap_or(&text).to_owned(),
+        |rest| format!("//{rest}"),
+    );
     let mut url = String::from("file://");
-    for byte in with_root.bytes() {
+    #[cfg(windows)]
+    let bytes = if let Some(authority) = text.strip_prefix("//") {
+        authority.as_bytes()
+    } else {
+        if !text.starts_with('/') {
+            url.push('/');
+        }
+        text.as_bytes()
+    };
+    #[cfg(unix)]
+    let bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        absolute.as_os_str().as_bytes()
+    };
+    #[cfg(not(any(unix, windows)))]
+    let text = absolute.to_string_lossy();
+    #[cfg(not(any(unix, windows)))]
+    let bytes = text.as_bytes();
+    for &byte in bytes {
         match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' | b':' => {
                 url.push(char::from(byte));
@@ -380,17 +425,32 @@ pub fn file_url(path: &Path) -> String {
 /// Escapes a path for a quoted ffmpeg concat-demuxer `file` directive.
 #[must_use]
 pub fn concat_path(path: &Path) -> String {
+    let Some(path) = checked_concat_path(path) else {
+        return String::new();
+    };
+    path
+}
+
+pub(crate) fn checked_concat_path(path: &Path) -> Option<String> {
     let absolute = absolute_path(path);
-    absolute
-        .to_string_lossy()
-        .replace('\\', "/")
-        .replace('\'', "'\\''")
+    let path = absolute.to_str()?;
+    if path.contains(['\r', '\n', '\0']) {
+        return None;
+    }
+    #[cfg(windows)]
+    let path = path.replace('\\', "/");
+    Some(path.replace('\'', "'\\''"))
 }
 
 /// Formats a duration with the precision ffmpeg's concat demuxer accepts.
 #[must_use]
 pub fn concat_seconds(seconds: Rational) -> String {
-    format!("{:.6}", seconds.to_f64())
+    let Some(micros) = seconds.checked_mul(Rational::from(1_000_000)) else {
+        return format!("{:.6}", seconds.to_f64());
+    };
+    let micros = micros.round().unsigned_abs();
+    let sign = if seconds.is_negative() { "-" } else { "" };
+    format!("{sign}{}.{:06}", micros / 1_000_000, micros % 1_000_000)
 }
 
 /// Prefix used by generated EDL titles and timeline names.
@@ -402,6 +462,9 @@ pub const PRODUCT_NAME: &str = "jumpcut";
 ///
 /// Propagates timecode conversion errors from the selected exporter.
 pub fn export(context: &ExportContext<'_>, format: ExportFormat) -> Result<String, ExportError> {
+    if context.drop_frame {
+        Timecode::new(0, context.frame_rate, true)?;
+    }
     match format {
         ExportFormat::Fcpxml => fcpxml::export(context),
         ExportFormat::Premiere => premiere::export(context),
@@ -419,6 +482,63 @@ mod tests {
         AnalysisConfig, Dbfs, DetectionThresholds, FrameConfig, Margins, ThresholdSelection,
     };
     use crate::rational::FrameRate;
+
+    #[test]
+    fn every_export_rejects_drop_frame_on_pal() {
+        // Drop-frame depends on the exact NTSC rate, so 25 fps cannot
+        // use it even for formats that never format a SMPTE label.
+        // https://ffmpeg.org/doxygen/trunk/timecode_8c_source.html
+        let analysis = fixture();
+        let context = ExportContext::with_timecode(
+            Path::new("/media/fixture.mov"),
+            &analysis,
+            FrameRate::FPS_25,
+            true,
+        );
+        for format in ExportFormat::ALL {
+            assert!(matches!(
+                export(&context, format),
+                Err(ExportError::Timecode(TimecodeError::InvalidDropFrameRate(
+                    _
+                )))
+            ));
+        }
+    }
+
+    #[test]
+    fn xml_escapes_control_characters_and_preserves_attribute_whitespace() {
+        // XML 1.0 §§2.2 and 3.3.3 restrict controls and normalize literal
+        // attribute whitespace. Character references preserve tab and LF.
+        // https://www.w3.org/TR/xml/
+        assert_eq!(xml_escape("é\t\n\u{1}&"), "é&#x9;&#xA;�&amp;");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn posix_file_urls_preserve_literal_backslashes_and_path_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        // RFC 8089 Appendix E distinguishes Unix paths from DOS separators.
+        // URI percent encoding encodes each literal path byte.
+        // https://www.rfc-editor.org/rfc/rfc8089.html
+        let path = Path::new(std::ffi::OsStr::from_bytes(b"/media/a\\b-\xFF.mov"));
+        assert_eq!(file_url(path), "file:///media/a%5Cb-%FF.mov");
+        assert_eq!(concat_path(Path::new("/media/a\\b.mov")), "/media/a\\b.mov");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_file_urls_preserve_unc_authority_and_drive() {
+        // RFC 8089 Appendix E.2 and E.3 map drives and UNC paths to separate
+        // file URI components. https://www.rfc-editor.org/rfc/rfc8089.html
+        assert_eq!(
+            file_url(Path::new(r"\\server\share\été.mov")),
+            "file://server/share/%C3%A9t%C3%A9.mov"
+        );
+        assert_eq!(
+            file_url(Path::new(r"\\?\C:\media\a # b.mov")),
+            "file:///C:/media/a%20%23%20b.mov"
+        );
+    }
 
     /// Deterministic 7-second plan: keep 0..2, 3..5 and 6..7 at 30 fps.
     pub(crate) fn fixture() -> Analysis {

@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Independent NLE oracle for jumpcut's timeline exports.
 
-Reads the OTIO, xmeml (FCP 7 XML) and FCPXML exports with the official
-OpenTimelineIO adapters and checks every clip's source range against the
-kept spans in jumpcut's JSON export, plus the source start timecode.
+Checks every format against independently specified source spans, including
+the start timecode. Uses the official OpenTimelineIO adapters for OTIO,
+xmeml (FCP 7 XML) and FCPXML.
 
 Only `opentimelineio` (and its adapter plugins) is imported: nothing from
 jumpcut. The SMPTE timecode arithmetic is written out here.
 
 Usage: oracle_nle.py DIR NAME [NAME ...]
-Each NAME needs DIR/NAME.json, NAME.otio, NAME.xml and NAME.fcpxml.
+Each NAME needs DIR/NAME.json, NAME.otio, NAME.xml, NAME.fcpxml,
+NAME.edl and NAME.concat.
 """
 
 import sys
@@ -17,7 +18,6 @@ from fractions import Fraction
 from pathlib import Path
 
 import json
-import opentimelineio as otio
 
 
 def seconds(text):
@@ -36,7 +36,7 @@ def label_frames(label, nominal, drop):
     return index
 
 
-def expected_clips(export):
+def json_clips(export):
     rate = Fraction(export["frame_rate"])
     nominal = round(rate)
     label = export.get("source_timecode")
@@ -52,7 +52,21 @@ def expected_clips(export):
     return rate, clips
 
 
+def expected_clips(name):
+    # nle_oracle.sh explicitly cuts frames [60,120) and [240,end)
+    # at 30000/1001, or [50,100) and [200,end) at 25 fps.
+    # The NTSC hour drops two labels at 54 minutes, so its start is
+    # 30 * 3600 - 2 * 54 = 107892. The PAL start is 25 * 36000.
+    if name == "ntsc":
+        return Fraction(30_000, 1_001), [(107_892, 60), (108_012, 120)]
+    if name == "pal":
+        return Fraction(25), [(900_000, 50), (900_100, 100)]
+    raise ValueError(f"fixture {name!r} has no expected ranges")
+
+
 def timeline(path, adapter):
+    import opentimelineio as otio
+
     result = otio.adapters.read_from_file(str(path), adapter_name=adapter)
     if isinstance(result, otio.schema.Timeline):
         return result
@@ -104,6 +118,34 @@ def check(path, adapter, rate, clips, exact, kinds):
     return failures
 
 
+def check_text_exports(directory, name, rate, clips):
+    nominal = round(rate)
+    drop = rate.denominator != 1
+    rows = (directory / f"{name}.edl").read_text(encoding="utf-8").splitlines()
+    flag = "FCM: DROP FRAME" if drop else "FCM: NON-DROP FRAME"
+    assert rows[1] == flag, rows[1]
+    events = [row.split()[-4:] for row in rows if row and row[0].isdigit()]
+    assert len(events) == len(clips), events
+    cursor = 0
+    for labels, (start, duration) in zip(events, clips):
+        got = tuple(label_frames(label, nominal, drop) for label in labels)
+        assert got == (start, start + duration, cursor, cursor + duration), (name, got)
+        cursor += duration
+
+    # FFmpeg's concat demuxer uses decimal seconds with microsecond
+    # precision relative to the physical file, not its SMPTE label.
+    rows = (directory / f"{name}.concat").read_text(encoding="utf-8").splitlines()
+    assert rows[0] == "ffconcat version 1.0", rows[0]
+    directives = [row.split() for row in rows if row.startswith(("inpoint ", "outpoint "))]
+    assert len(directives) == 2 * len(clips), directives
+    offset = clips[0][0]
+    for index, (start, duration) in enumerate(clips):
+        left, right = directives[2 * index: 2 * index + 2]
+        assert left[0] == "inpoint" and right[0] == "outpoint", (left, right)
+        for value, frame in [(left[1], start), (right[1], start + duration)]:
+            assert abs(Fraction(value) - (frame - offset) / rate) <= Fraction(1, 2_000_000), value
+
+
 def main():
     directory = Path(sys.argv[1])
     names = sys.argv[2:]
@@ -111,8 +153,9 @@ def main():
     failures = []
     for name in names:
         export = json.loads((directory / f"{name}.json").read_text(encoding="utf-8"))
-        rate, clips = expected_clips(export)
-        assert clips, f"{name}: no kept spans"
+        rate, clips = expected_clips(name)
+        assert json_clips(export) == (rate, clips), f"{name}: JSON disagrees with fixture"
+        check_text_exports(directory, name, rate, clips)
         integral = rate.denominator == 1
         print(f"{name}: {len(clips)} clips at {rate} fps, first source frame {clips[0][0]}")
         failures += check(directory / f"{name}.otio", "otio_json", rate, clips, True, ["Video", "Audio"])
@@ -126,7 +169,7 @@ def main():
         print("FAIL:", failure)
     if failures:
         sys.exit(1)
-    print("all NLE timelines match the JSON export")
+    print("all NLE timelines match the fixture")
 
 
 if __name__ == "__main__":

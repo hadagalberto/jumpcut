@@ -38,6 +38,8 @@ fn gitattributes_normalises_text_and_leaves_media_binary() {
 #[test]
 fn ci_uses_per_os_ffmpeg_and_the_release_test_gate() {
     let ci = read(".github/workflows/ci.yml");
+    assert!(ci.contains("on:\n  push:\n  pull_request:\n  workflow_dispatch:"));
+    assert!(ci.contains("cargo build --workspace --locked"));
     assert!(ci.contains("os: [ubuntu-latest, windows-latest, macos-latest]"));
     for os in ["Linux", "macOS", "Windows"] {
         assert!(

@@ -54,7 +54,7 @@ enum Command {
         /// Frame rate, e.g. 25, 29.97 or 30000/1001.
         #[arg(long, default_value = "29.97")]
         rate: FrameRate,
-        /// Use drop-frame counting (29.97 / 59.94 only).
+        /// Use drop-frame counting (exact multiples of 30000/1001).
         #[arg(long)]
         drop_frame: bool,
     },
@@ -100,7 +100,7 @@ struct AnalyzeOptions {
     /// Margin before and after speech, or `before,after`.
     #[arg(long, default_value = "0.1s", value_name = "SECONDS")]
     margin: String,
-    /// Merge kept gaps shorter than this into the surrounding cut.
+    /// Join kept spans separated by a shorter silence.
     #[arg(long, default_value = "0s")]
     merge_gap: Seconds,
     /// Speed up silences by this factor instead of cutting them.
@@ -279,15 +279,20 @@ fn write_json(
     analysis: &jumpcut_core::Analysis,
     compact: bool,
 ) -> Result<()> {
-    let value = if compact {
-        compact_analysis(analysis)
+    let result = if compact {
+        serde_json::to_writer_pretty(&mut *out, &compact_analysis(analysis))
     } else {
-        serde_json::to_value(analysis)?
+        serde_json::to_writer_pretty(&mut *out, analysis)
     };
-    // Serialise first: serde_json's writer errors hide the io::Error from
-    // the error chain, so a closed pipe would not be recognised.
-    let text = serde_json::to_string_pretty(&value)?;
-    writeln!(out, "{text}")?;
+    // Preserve BrokenPipe in the error chain without buffering the entire
+    // per-frame JSON document.
+    result.map_err(|error| {
+        error.io_error_kind().map_or_else(
+            || anyhow::anyhow!("{error}"),
+            |kind| io::Error::new(kind, error.to_string()).into(),
+        )
+    })?;
+    writeln!(out)?;
     Ok(())
 }
 
@@ -376,8 +381,7 @@ fn run_render(out: &mut impl Write, args: RenderArgs) -> Result<()> {
         let text = export(&context, format)?;
         match output {
             Some(path) => {
-                std::fs::write(&path, text)
-                    .with_context(|| format!("failed to write {}", path.display()))?;
+                write_export(&input, &path, &text)?;
                 writeln!(out, "wrote {format} timeline to {}", path.display())?;
             }
             None => write!(out, "{text}")?,
@@ -412,6 +416,23 @@ fn run_render(out: &mut impl Write, args: RenderArgs) -> Result<()> {
         outcome.strategy,
         analysis.output_duration().to_f64()
     )?;
+    Ok(())
+}
+
+fn write_export(input: &std::path::Path, path: &std::path::Path, text: &str) -> Result<()> {
+    let destination = std::path::absolute(path)?;
+    if let Ok(existing) = destination.canonicalize() {
+        anyhow::ensure!(
+            input.canonicalize()? != existing,
+            "input and output are the same file"
+        );
+    }
+    let parent = destination.parent().context("output must be a file")?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    staged.write_all(text.as_bytes())?;
+    staged
+        .persist(&destination)
+        .with_context(|| format!("failed to write {}", path.display()))?;
     Ok(())
 }
 

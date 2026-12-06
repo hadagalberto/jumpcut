@@ -6,6 +6,15 @@ semantic versioning.
 
 ## [Unreleased]
 
+### Fixed in the independent audit
+
+- Apply asymmetric margins on the documented sides of speech, join kept
+  spans across short silences, and honour explicit cuts during speed-ups.
+- Use exact stream duration ticks, align delayed audio and combine tracks of
+  different lengths. Keep NLE retime boundaries on the record frame grid.
+- Bound media subprocess deadlines and captured output. Preserve existing
+  destinations when rendering fails, and reject exporting over the input.
+
 ### Improvements (2026-12 review)
 
 See [docs/IMPROVEMENTS-2026-12.md](docs/IMPROVEMENTS-2026-12.md) for the item

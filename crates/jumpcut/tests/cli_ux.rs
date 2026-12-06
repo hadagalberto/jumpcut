@@ -7,17 +7,16 @@ use std::process::{Command, Stdio};
 use clap::Parser;
 use jumpcut::Cli;
 
+#[path = "../../jumpcut-core/tests/common/subprocess.rs"]
+mod subprocess;
+
 const BINARY: &str = env!("CARGO_BIN_EXE_jumpcut");
 
 /// Whether ffmpeg and ffprobe run; prints a skip note otherwise.
 fn tools_available(test: &str) -> bool {
     let runs = |tool: &str| {
-        Command::new(tool)
-            .arg("-version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
+        subprocess::output(Command::new(tool).arg("-version"))
+            .is_ok_and(|output| output.status.success())
     };
     let available = runs("ffmpeg") && runs("ffprobe");
     if !available {
@@ -27,13 +26,18 @@ fn tools_available(test: &str) -> bool {
 }
 
 fn ffmpeg(args: &[&str], output: &Path) {
-    let status = Command::new("ffmpeg")
-        .args(["-hide_banner", "-loglevel", "error", "-y"])
-        .args(args)
-        .arg(output)
-        .status()
-        .expect("ffmpeg runs");
-    assert!(status.success(), "ffmpeg {args:?} failed");
+    let result = subprocess::output(
+        Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y"])
+            .args(args)
+            .arg(output),
+    )
+    .expect("ffmpeg runs");
+    assert!(
+        result.status.success(),
+        "ffmpeg {args:?} failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
 }
 
 #[test]
@@ -62,14 +66,17 @@ fn broken_stdout_pipe_exits_cleanly() {
         .spawn()
         .unwrap();
     let mut stdout = child.stdout.take().unwrap();
+    let errors = child.stderr.take().unwrap();
+    let mut deadline = subprocess::Deadline::watch(child, subprocess::TEST_TIMEOUT);
     let mut first = [0_u8; 1];
     stdout.read_exact(&mut first).unwrap();
     assert_eq!(&first, b"{");
     drop(stdout);
-    let output = child.wait_with_output().unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let errors = subprocess::drain(errors, subprocess::DIAGNOSTIC_LIMIT).unwrap();
+    let status = deadline.wait().unwrap();
+    let stderr = String::from_utf8_lossy(&errors.bytes);
     assert!(!stderr.contains("panicked"), "{stderr}");
-    assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+    assert_eq!(status.code(), Some(0), "stderr: {stderr}");
 }
 
 #[test]
@@ -108,14 +115,53 @@ fn video_without_audio_has_a_clear_error() {
         ],
         &input,
     );
-    let output = Command::new(BINARY)
-        .args(["analyze", input.to_str().unwrap()])
-        .output()
-        .unwrap();
+    let output =
+        subprocess::output(Command::new(BINARY).args(["analyze", input.to_str().unwrap()]))
+            .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
     assert!(stderr.contains("no audio stream"), "{stderr}");
     assert!(!stderr.contains("Stream map"), "{stderr}");
+}
+
+#[test]
+fn local_paths_with_option_prefixes_and_unicode_are_files() {
+    if !tools_available("local_paths_with_option_prefixes_and_unicode_are_files") {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let input = "-été's & speech.wav";
+    let path = directory.path().join(input);
+    ffmpeg(
+        &["-f", "lavfi", "-i", "sine=sample_rate=16000:duration=1"],
+        &path,
+    );
+    let original = std::fs::read(&path).unwrap();
+    let probed = subprocess::output(
+        Command::new(BINARY)
+            .current_dir(directory.path())
+            .args(["probe", "--json", "--", input]),
+    )
+    .unwrap();
+    assert!(
+        probed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&probed.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&probed.stdout).unwrap();
+    // The lavfi source has exactly 16,000 samples at 16 kHz.
+    assert_eq!(json["duration"], serde_json::json!({"num":1,"den":1}));
+    let exported = subprocess::output(
+        Command::new(BINARY)
+            .args(["--export", "json", "-o"])
+            .arg(&path)
+            .arg("--")
+            .arg(&path),
+    )
+    .unwrap();
+    assert!(!exported.status.success());
+    assert!(String::from_utf8_lossy(&exported.stderr).contains("same file"));
+    assert_eq!(std::fs::read(path).unwrap(), original);
 }
 
 /// The progress line is only drawn when stderr is a terminal, so run the
@@ -128,12 +174,8 @@ fn render_progress_is_drawn_on_a_terminal() {
     if !tools_available("render_progress_is_drawn_on_a_terminal") {
         return;
     }
-    let has_script = Command::new("script")
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success());
+    let has_script = subprocess::output(Command::new("script").arg("--version"))
+        .is_ok_and(|output| output.status.success());
     if !has_script {
         eprintln!("skipping render_progress_is_drawn_on_a_terminal: script(1) not installed");
         return;
@@ -162,11 +204,8 @@ fn render_progress_is_drawn_on_a_terminal() {
         input.to_str().unwrap(),
         output.to_str().unwrap()
     );
-    let result = Command::new("script")
-        .args(["-qec", &command, "/dev/null"])
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+    let result =
+        subprocess::output(Command::new("script").args(["-qec", &command, "/dev/null"])).unwrap();
     let screen = String::from_utf8_lossy(&result.stdout);
     assert!(result.status.success(), "{screen}");
     assert!(screen.contains("rendering: segment"), "{screen}");
@@ -174,10 +213,12 @@ fn render_progress_is_drawn_on_a_terminal() {
     assert!(output.is_file());
 
     // Without a terminal (stderr piped) nothing is drawn.
-    let piped = Command::new(BINARY)
-        .args([input.to_str().unwrap(), "-o", output.to_str().unwrap()])
-        .output()
-        .unwrap();
+    let piped = subprocess::output(Command::new(BINARY).args([
+        input.to_str().unwrap(),
+        "-o",
+        output.to_str().unwrap(),
+    ]))
+    .unwrap();
     assert!(piped.status.success());
     assert!(!String::from_utf8_lossy(&piped.stderr).contains("rendering:"));
 }
