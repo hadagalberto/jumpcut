@@ -13,7 +13,7 @@
 //! <https://developer.apple.com/library/archive/documentation/AppleApplications/Reference/FinalCutPro_XML/DTD/DTD.html>.
 //! The independent hierarchy and value checks live in `tests/nle_schema.rs`.
 
-use crate::export::{ExportContext, ExportError, PRODUCT_NAME, file_url, xml_escape};
+use crate::export::{ExportContext, ExportError, PRODUCT_NAME, TimelineClip, file_url, xml_escape};
 use std::fmt::Write;
 
 /// Id shared by the single media definition and all clip references.
@@ -29,7 +29,9 @@ const MEDIA_ID: &str = "jumpcut-media-1";
 /// Returns [`ExportError::Timecode`] for an unrepresentable timeline boundary.
 pub fn export(context: &ExportContext<'_>) -> Result<String, ExportError> {
     let rate = context.frame_rate.nominal_fps();
-    let ntsc = if context.frame_rate.is_ntsc() {
+    let rational = context.frame_rate.as_rational();
+    let ntsc_rate = crate::Rational::new(i128::from(rate) * 1000, 1001).ok();
+    let ntsc = if Some(rational) == ntsc_rate {
         "TRUE"
     } else {
         "FALSE"
@@ -37,11 +39,15 @@ pub fn export(context: &ExportContext<'_>) -> Result<String, ExportError> {
     let width = context.video.width;
     let height = context.video.height;
     let name = xml_escape(&context.source_name());
-    let total_frames = context.frames(context.output_duration());
+    let clips = context.nle_clips()?;
+    let total_frames = clips
+        .last()
+        .map_or(0, |clip| context.frames(clip.record_end));
     // The source timecode belongs to the media file, not to a particular clip.
     // It is emitted once: the media's start timecode (frame zero when it has
     // none). Clip <in>/<out> stay media-relative, as the xmeml docs require.
-    let source_tc = context.timecode(context.source_offset())?.format();
+    let source_tc = context.timecode(context.nle_source_offset()?)?;
+    let media_frames = context.checked_frames(context.analysis.plan.source_duration)?;
     let tc_format = if context.drop_frame { "DF" } else { "NDF" };
 
     let mut out = String::new();
@@ -56,20 +62,30 @@ pub fn export(context: &ExportContext<'_>) -> Result<String, ExportError> {
     out.push_str(&rate_block("    ", rate, ntsc));
     out.push_str("    <media>\n");
 
-    out.push_str("      <video>\n");
-    out.push_str("        <format>\n");
-    out.push_str("          <samplecharacteristics>\n");
-    out.push_str(&rate_block("            ", rate, ntsc));
-    let _ = writeln!(out, "            <width>{width}</width>");
-    let _ = writeln!(out, "            <height>{height}</height>");
-    out.push_str("          </samplecharacteristics>\n");
-    out.push_str("        </format>\n");
-    out.push_str("        <track>\n");
-    out.push_str(&clip_items(
-        context, false, rate, ntsc, &name, &source_tc, tc_format,
-    ));
-    out.push_str("        </track>\n");
-    out.push_str("      </video>\n");
+    if context.has_video {
+        out.push_str("      <video>\n");
+        out.push_str("        <format>\n");
+        out.push_str("          <samplecharacteristics>\n");
+        out.push_str(&rate_block("            ", rate, ntsc));
+        let _ = writeln!(out, "            <width>{width}</width>");
+        let _ = writeln!(out, "            <height>{height}</height>");
+        out.push_str("          </samplecharacteristics>\n");
+        out.push_str("        </format>\n");
+        out.push_str("        <track>\n");
+        out.push_str(&clip_items(
+            context,
+            &clips,
+            false,
+            rate,
+            ntsc,
+            &name,
+            source_tc,
+            tc_format,
+            media_frames,
+        ));
+        out.push_str("        </track>\n");
+        out.push_str("      </video>\n");
+    }
 
     out.push_str("      <audio>\n");
     out.push_str("        <format>\n");
@@ -80,7 +96,15 @@ pub fn export(context: &ExportContext<'_>) -> Result<String, ExportError> {
     out.push_str("        </format>\n");
     out.push_str("        <track>\n");
     out.push_str(&clip_items(
-        context, true, rate, ntsc, &name, &source_tc, tc_format,
+        context,
+        &clips,
+        true,
+        rate,
+        ntsc,
+        &name,
+        source_tc,
+        tc_format,
+        media_frames,
     ));
     out.push_str("        </track>\n");
     out.push_str("      </audio>\n");
@@ -104,20 +128,20 @@ fn rate_block(indent: &str, rate: u32, ntsc: &str) -> String {
 )]
 fn clip_items(
     context: &ExportContext<'_>,
+    clips: &[TimelineClip],
     audio: bool,
     rate: u32,
     ntsc: &str,
     name: &str,
-    source_tc: &str,
+    source_tc: crate::Timecode,
     tc_format: &str,
+    media_frames: u64,
 ) -> String {
     let width = context.video.width;
     let height = context.video.height;
-    // Media length in frames, not the out point of the first clip.
-    let media_frames = context.frames(context.analysis.plan.source_duration);
     let url = xml_escape(&file_url(context.source));
     let mut out = String::new();
-    for clip in context.clips() {
+    for clip in clips {
         let source_in = context.frames(clip.source_start);
         let source_out = context.frames(clip.source_end);
         let record_in = context.frames(clip.record_start);
@@ -136,19 +160,26 @@ fn clip_items(
         out.push_str(&rate_block("            ", rate, ntsc));
         let _ = writeln!(out, "            <start>{record_in}</start>");
         let _ = writeln!(out, "            <end>{record_out}</end>");
-        let _ = writeln!(out, "            <in>{source_in}</in>");
-        let _ = writeln!(out, "            <out>{source_out}</out>");
-        if let Some(speed) = clip.speed {
-            let _ = writeln!(out, "            <!-- jumpcut speed: {speed:.6}x -->");
+        if clip.speed.is_some() {
+            let _ = writeln!(
+                out,
+                "            <in>0</in>\n            <out>{duration}</out>"
+            );
+            write_time_remap(&mut out, kind, source_in, source_out, duration);
+        } else {
+            let _ = writeln!(out, "            <in>{source_in}</in>");
+            let _ = writeln!(out, "            <out>{source_out}</out>");
         }
-        let _ = writeln!(
-            out,
-            "            <link><linkclipref>{linked}</linkclipref></link>"
-        );
+        if context.has_video {
+            let _ = writeln!(
+                out,
+                "            <link><linkclipref>{linked}</linkclipref></link>"
+            );
+        }
 
         // Define the media once (in the first video clip); all other clips
         // reference that definition by id.
-        if !audio && clip.index == 0 {
+        if (!audio || !context.has_video) && clip.index == 0 {
             let _ = writeln!(out, "            <file id=\"{MEDIA_ID}\">");
             let _ = writeln!(out, "              <name>{name}</name>");
             let _ = writeln!(out, "              <pathurl>{url}</pathurl>");
@@ -156,11 +187,7 @@ fn clip_items(
             out.push_str(&rate_block("              ", rate, ntsc));
             let _ = writeln!(out, "              <timecode>");
             let _ = writeln!(out, "                <string>{source_tc}</string>");
-            let _ = writeln!(
-                out,
-                "                <frame>{}</frame>",
-                context.frames(context.source_offset())
-            );
+            let _ = writeln!(out, "                <frame>{}</frame>", source_tc.frames());
             out.push_str(&rate_block("                ", rate, ntsc));
             let _ = writeln!(
                 out,
@@ -168,10 +195,12 @@ fn clip_items(
             );
             let _ = writeln!(out, "              </timecode>");
             let _ = writeln!(out, "              <media>");
-            let _ = writeln!(
-                out,
-                "                <video><duration>{media_frames}</duration><width>{width}</width><height>{height}</height></video>"
-            );
+            if context.has_video {
+                let _ = writeln!(
+                    out,
+                    "                <video><duration>{media_frames}</duration><width>{width}</width><height>{height}</height></video>"
+                );
+            }
             let _ = writeln!(
                 out,
                 "                <audio><duration>{media_frames}</duration><numOutputChannels>2</numOutputChannels><format>int</format><sampleRate>48000</sampleRate></audio>"
@@ -184,6 +213,20 @@ fn clip_items(
         let _ = writeln!(out, "          </clipitem>");
     }
     out
+}
+
+fn write_time_remap(out: &mut String, kind: &str, start: u64, end: u64, duration: u64) {
+    // Apple's XMEML Topics: a straight graph maps clip-local frame positions
+    // (when) to media frames (value). The last keyframe is the clip duration.
+    let _ = writeln!(
+        out,
+        "            <filter><effect><name>Time Remap</name><effectid>timeremap</effectid><effectcategory>motion</effectcategory><effecttype>motion</effecttype><mediatype>{kind}</mediatype>\n\
+         <parameter><parameterid>variablespeed</parameterid><value>0</value></parameter>\n\
+         <parameter><parameterid>graphdict</parameterid>\n\
+         <keyframe><when>0</when><value>{start}</value><speedkfin>TRUE</speedkfin></keyframe>\n\
+         <keyframe><when>{duration}</when><value>{end}</value><speedkfout>TRUE</speedkfout></keyframe>\n\
+         </parameter></effect></filter>"
+    );
 }
 
 #[cfg(test)]

@@ -23,20 +23,21 @@
 //! remapped onto the edited timeline; subtitle streams are dropped with a
 //! warning.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write;
-use std::io::{self, BufRead, BufReader, Write as IoWrite};
+use std::io::{self, BufRead, BufReader, Read, Write as IoWrite};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use tempfile::NamedTempFile;
 use thiserror::Error;
 
 use crate::analysis::{Analysis, Edit, SegmentPlan};
-use crate::export::{concat_path, concat_seconds};
+use crate::export::{checked_concat_path, concat_seconds};
 use crate::ffprobe::{ChapterInfo, ProbeError, probe_file};
+use crate::process::{DIAGNOSTIC_LIMIT, Deadline, MEDIA_TIMEOUT};
 use crate::rational::Rational;
 use crate::tool;
 
@@ -240,7 +241,7 @@ impl RenderOptions {
         } else {
             self.parallel_segments
         };
-        requested.clamp(1, segments.max(1))
+        requested.clamp(1, segments.clamp(1, MAX_PARALLEL_SEGMENTS))
     }
 }
 
@@ -383,14 +384,14 @@ pub fn filter_script(plan: &RenderPlan, options: &RenderOptions) -> String {
     let inputs = options.audio_inputs();
     let mut chains = Vec::with_capacity(plan.segments.len() * (1 + inputs));
     for (index, segment) in plan.segments.iter().enumerate() {
-        let start = segment.start.to_f64();
-        let end = segment.end.to_f64();
+        let start = concat_seconds(segment.start);
+        let end = concat_seconds(segment.end);
         if options.has_video {
             let pts = match segment.speed {
                 Some(speed) => format!("settb=1/1000000,setpts=(PTS-STARTPTS)/{speed:.6}"),
                 None => "settb=1/1000000,setpts=PTS-STARTPTS".to_owned(),
             };
-            let mut chain = format!("[0:v]trim=start={start:.6}:end={end:.6},{pts}");
+            let mut chain = format!("[0:V:0]trim=start={start}:end={end},{pts}");
             if let (Some(speed), Some(rate)) = (segment.speed, options.frame_rate) {
                 let target = (rate.as_rational().to_f64() * speed).clamp(1.0, 1000.0);
                 let _ = write!(chain, ",fps={target:.6}");
@@ -404,8 +405,9 @@ pub fn filter_script(plan: &RenderPlan, options: &RenderOptions) -> String {
             } else {
                 format!("[0:a:{stream}]")
             };
-            let mut chain =
-                format!("{source}atrim=start={start:.6}:end={end:.6},asetpts=PTS-STARTPTS");
+            let mut chain = format!(
+                "{source}aresample=async=1:first_pts=0,apad,atrim=start={start}:end={end},asetpts=PTS-STARTPTS"
+            );
             if let Some(speed) = segment.speed {
                 for factor in crate::analysis::atempo_chain(speed) {
                     let _ = write!(chain, ",atempo={factor:.6}");
@@ -451,7 +453,9 @@ pub fn filter_script(plan: &RenderPlan, options: &RenderOptions) -> String {
 #[must_use]
 pub fn concat_list(plan: &RenderPlan, input: &Path) -> String {
     let mut out = String::from("ffconcat version 1.0\n");
-    let file = concat_path(input);
+    let Some(file) = checked_concat_path(input) else {
+        return out;
+    };
     for segment in &plan.segments {
         let _ = writeln!(out, "file '{file}'");
         let _ = writeln!(out, "inpoint {}", concat_seconds(segment.start));
@@ -463,14 +467,11 @@ pub fn concat_list(plan: &RenderPlan, input: &Path) -> String {
     out
 }
 
-fn base_args() -> Vec<String> {
-    vec![
-        "-hide_banner".to_owned(),
-        "-loglevel".to_owned(),
-        "error".to_owned(),
-        "-nostdin".to_owned(),
-        "-y".to_owned(),
-    ]
+fn base_args() -> Vec<OsString> {
+    ["-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
+        .into_iter()
+        .map(OsString::from)
+        .collect()
 }
 
 /// Concatenates `[prefix{k}]` labels for `k` in `0..count`.
@@ -482,8 +483,8 @@ fn stream_labels(prefix: &str, count: usize) -> String {
     labels
 }
 
-fn push(args: &mut Vec<String>, values: &[&str]) {
-    args.extend(values.iter().map(|value| (*value).to_owned()));
+fn push(args: &mut Vec<OsString>, values: &[&str]) {
+    args.extend(values.iter().map(OsString::from));
 }
 
 /// Builds the complete ffmpeg argument vector.
@@ -512,20 +513,42 @@ pub fn ffmpeg_args_with_chapters(
     list_path: Option<&Path>,
     chapters: Option<&Path>,
 ) -> Vec<String> {
+    display_args(native_ffmpeg_args(
+        plan, input, output, options, list_path, chapters,
+    ))
+}
+
+fn display_args(args: Vec<OsString>) -> Vec<String> {
+    args.into_iter()
+        .map(|arg| {
+            arg.into_string()
+                .unwrap_or_else(|arg| arg.to_string_lossy().into_owned())
+        })
+        .collect()
+}
+
+fn native_ffmpeg_args(
+    plan: &RenderPlan,
+    input: &Path,
+    output: &Path,
+    options: &RenderOptions,
+    list_path: Option<&Path>,
+    chapters: Option<&Path>,
+) -> Vec<OsString> {
     let mut args = base_args();
     match plan.strategy {
         RenderStrategy::FilterScript => {
-            args.push("-i".to_owned());
-            args.push(input.to_string_lossy().into_owned());
+            push(&mut args, &["-protocol_whitelist", "file", "-i"]);
+            args.push(input.as_os_str().to_owned());
             push_chapter_input(&mut args, chapters);
-            args.push("-filter_complex".to_owned());
-            args.push(filter_script(plan, options));
+            args.push("-filter_complex".into());
+            args.push(filter_script(plan, options).into());
             if options.has_video {
                 push(&mut args, &["-map", "[outv]"]);
             }
             for label in audio_output_labels(options) {
-                args.push("-map".to_owned());
-                args.push(label);
+                args.push("-map".into());
+                args.push(label.into());
             }
             if plan.segments.iter().any(|segment| segment.speed.is_some()) {
                 // Retimed video no longer lands on the source frame grid; a
@@ -538,11 +561,22 @@ pub fn ffmpeg_args_with_chapters(
             }
         }
         RenderStrategy::ConcatDemuxer => {
-            push(&mut args, &["-f", "concat", "-safe", "0", "-i"]);
-            args.push(list_path.unwrap_or(input).to_string_lossy().into_owned());
+            push(
+                &mut args,
+                &[
+                    "-protocol_whitelist",
+                    "file",
+                    "-f",
+                    "concat",
+                    "-safe",
+                    "0",
+                    "-i",
+                ],
+            );
+            args.push(list_path.unwrap_or(input).as_os_str().to_owned());
             push_chapter_input(&mut args, chapters);
             if options.has_video {
-                push(&mut args, &["-map", "0:v:0"]);
+                push(&mut args, &["-map", "0:V:0"]);
             }
             if options.has_audio {
                 // Without an explicit map ffmpeg keeps only its "best" audio
@@ -560,15 +594,15 @@ pub fn ffmpeg_args_with_chapters(
     push_codec_args(&mut args, output, options);
     push_audio_tags(&mut args, options);
     if !options.has_audio {
-        args.push("-an".to_owned());
+        args.push("-an".into());
     }
     if !options.has_video {
-        args.push("-vn".to_owned());
+        args.push("-vn".into());
     }
     if is_mp4_container(output) {
         push(&mut args, &["-movflags", "+faststart"]);
     }
-    args.push(output.to_string_lossy().into_owned());
+    args.push(output.as_os_str().to_owned());
     args
 }
 
@@ -586,26 +620,44 @@ pub fn segment_args(
     output: &Path,
     options: &RenderOptions,
 ) -> Vec<String> {
+    display_args(native_segment_args(segment, input, output, options))
+}
+
+fn native_segment_args(
+    segment: &RenderSegment,
+    input: &Path,
+    output: &Path,
+    options: &RenderOptions,
+) -> Vec<OsString> {
     let mut args = base_args();
-    args.push("-ss".to_owned());
-    args.push(concat_seconds(segment.start));
-    args.push("-i".to_owned());
-    args.push(input.to_string_lossy().into_owned());
-    args.push("-t".to_owned());
-    args.push(concat_seconds(segment.end - segment.start));
+    args.push("-ss".into());
+    args.push(concat_seconds(segment.start).into());
+    push(&mut args, &["-protocol_whitelist", "file", "-i"]);
+    args.push(input.as_os_str().to_owned());
+    args.push("-t".into());
+    let duration = concat_seconds(segment.end - segment.start);
+    args.push(duration.as_str().into());
     if options.has_video {
-        push(&mut args, &["-map", "0:v:0"]);
+        push(&mut args, &["-map", "0:V:0"]);
     }
     let inputs = options.audio_inputs();
+    let padding = format!("aresample=async=1:first_pts=0,apad=whole_dur={duration}");
     if options.mixes() {
-        let sources = stream_labels("0:a:", inputs);
-        args.push("-filter_complex".to_owned());
-        args.push(format!("{sources}amix=inputs={inputs}:normalize=0[a]"));
+        let mut filters = String::new();
+        for stream in 0..inputs {
+            let _ = write!(filters, "[0:a:{stream}]{padding}[a{stream}];");
+        }
+        let sources = stream_labels("a", inputs);
+        args.push("-filter_complex".into());
+        args.push(format!("{filters}{sources}amix=inputs={inputs}:normalize=0[a]").into());
         push(&mut args, &["-map", "[a]"]);
     } else if inputs == 1 {
         push(&mut args, &["-map", "0:a:0"]);
     } else if inputs > 1 {
         push(&mut args, &["-map", "0:a"]);
+    }
+    if inputs > 1 && !options.mixes() {
+        push(&mut args, &["-af", &padding]);
     }
     push_chapter_map(&mut args, None);
     push_codec_args(&mut args, output, options);
@@ -614,25 +666,28 @@ pub fn segment_args(
     // copy was checked to keep an exact frame count and evenly spaced,
     // monotonic timestamps (`tests/render_accuracy.rs`), so the quality and
     // size cost of disabling B-frames is not needed.
-    args.push(output.to_string_lossy().into_owned());
+    args.push(output.as_os_str().to_owned());
     args
 }
 
-fn push_chapter_input(args: &mut Vec<String>, chapters: Option<&Path>) {
+fn push_chapter_input(args: &mut Vec<OsString>, chapters: Option<&Path>) {
     if let Some(path) = chapters {
-        push(args, &["-f", "ffmetadata", "-i"]);
-        args.push(path.to_string_lossy().into_owned());
+        push(
+            args,
+            &["-protocol_whitelist", "file", "-f", "ffmetadata", "-i"],
+        );
+        args.push(path.as_os_str().to_owned());
     }
 }
 
-fn push_chapter_map(args: &mut Vec<String>, chapters: Option<&Path>) {
+fn push_chapter_map(args: &mut Vec<OsString>, chapters: Option<&Path>) {
     // ffmpeg copies chapters from the first input by default, with their
     // original (now stale) times; either take the remapped file or none.
     let source = if chapters.is_some() { "1" } else { "-1" };
     push(args, &["-map_chapters", source]);
 }
 
-fn push_codec_args(args: &mut Vec<String>, output: &Path, options: &RenderOptions) {
+fn push_codec_args(args: &mut Vec<OsString>, output: &Path, options: &RenderOptions) {
     if options.copy {
         if options.has_video {
             push(args, &["-c:v", "copy"]);
@@ -644,12 +699,18 @@ fn push_codec_args(args: &mut Vec<String>, output: &Path, options: &RenderOption
         return;
     }
     if options.has_video {
-        let encoder = options.encoder.as_deref().unwrap_or("libx264");
+        let webm = extension(output).as_deref() == Some("webm");
+        let default_encoder = if webm { "libvpx-vp9" } else { "libx264" };
+        let encoder = options.encoder.as_deref().unwrap_or(default_encoder);
         push(args, &["-c:v", encoder]);
         if options.encoder.is_none() {
-            args.push("-crf".to_owned());
-            args.push(options.crf.to_string());
-            push(args, &["-preset", "medium"]);
+            args.push("-crf".into());
+            args.push(options.crf.to_string().into());
+            if webm {
+                push(args, &["-b:v", "0"]);
+            } else {
+                push(args, &["-preset", "medium"]);
+            }
         }
     }
     if options.has_audio {
@@ -658,13 +719,13 @@ fn push_codec_args(args: &mut Vec<String>, output: &Path, options: &RenderOption
         // PCM ignores a bitrate request (and ffmpeg warns about it); only
         // lossy codecs use the configured target bitrate.
         if audio_uses_bitrate(codec) {
-            args.push("-b:a".to_owned());
-            args.push(format!("{}k", options.audio_bitrate_kbps));
+            args.push("-b:a".into());
+            args.push(format!("{}k", options.audio_bitrate_kbps).into());
         }
     }
 }
 
-fn push_audio_tags(args: &mut Vec<String>, options: &RenderOptions) {
+fn push_audio_tags(args: &mut Vec<OsString>, options: &RenderOptions) {
     if options.mixes() {
         return;
     }
@@ -676,8 +737,8 @@ fn push_audio_tags(args: &mut Vec<String>, options: &RenderOptions) {
     {
         for (key, value) in [("language", &tags.language), ("title", &tags.title)] {
             if let Some(value) = value {
-                args.push(format!("-metadata:s:a:{stream}"));
-                args.push(format!("{key}={value}"));
+                args.push(format!("-metadata:s:a:{stream}").into());
+                args.push(format!("{key}={value}").into());
             }
         }
     }
@@ -738,8 +799,9 @@ pub fn remap_chapters(chapters: &[ChapterInfo], plan: &SegmentPlan) -> Vec<Chapt
     let mut sorted: Vec<&ChapterInfo> = chapters.iter().collect();
     sorted.sort_by_key(|chapter| chapter.start);
     let mut mapped: Vec<(Rational, bool, Option<String>)> = Vec::new();
-    for chapter in sorted {
-        let Some(position) = plan.source_to_record(chapter.start) else {
+    let positions = plan.record_positions(sorted.iter().map(|chapter| chapter.start));
+    for (chapter, position) in sorted.iter().zip(positions) {
+        let Some(position) = position else {
             continue;
         };
         if let Some(last) = mapped.last_mut() {
@@ -834,12 +896,20 @@ pub fn render_with_progress(
     if !input.is_file() {
         return Err(RenderError::InputNotFound(input.to_path_buf()));
     }
-    let ffmpeg = tool::find("ffmpeg").ok_or_else(|| RenderError::ToolMissing {
+    let input_path = std::path::absolute(input)?;
+    let input = input_path.as_path();
+    check_destination(input, output)?;
+    let ffmpeg = tool::find_media_tool("ffmpeg").ok_or_else(|| RenderError::ToolMissing {
         tool: "ffmpeg".to_owned(),
     })?;
     let info = probe_file(input)?;
     let (options, mut warnings) = probed_options(options, &info, analysis, output);
     let plan = RenderPlan::from_analysis(analysis, &options)?;
+    if options.copy && checked_concat_path(input).is_none() {
+        return Err(RenderError::InvalidOptions(
+            "source path cannot be represented in an ffconcat file directive".to_owned(),
+        ));
+    }
 
     let chapters = remap_chapters(&info.chapters, &analysis.plan);
     if chapters.len() < info.chapters.len() {
@@ -848,21 +918,16 @@ pub fn render_with_progress(
             info.chapters.len() - chapters.len()
         ));
     }
-    let chapter_file = if chapters.is_empty() {
-        None
-    } else {
-        let mut file = NamedTempFile::new()?;
-        file.write_all(ffmetadata_chapters(&chapters).as_bytes())?;
-        file.flush()?;
-        Some(file)
-    };
+    let chapter_file = write_chapter_file(&chapters)?;
     let chapter_path = chapter_file.as_ref().map(NamedTempFile::path);
     let total = analysis.output_duration().to_f64().max(f64::MIN_POSITIVE);
 
+    let destination = std::path::absolute(output)?;
+    let staged = stage_render_destination(&destination)?;
     let mut list_file = NamedTempFile::new()?;
     // Keeps the encoded spans alive until the join below has read them.
     let mut _segment_dir: Option<tempfile::TempDir> = None;
-    let args = if plan.strategy == RenderStrategy::ConcatDemuxer && !options.copy {
+    let mut args = if plan.strategy == RenderStrategy::ConcatDemuxer && !options.copy {
         // Re-encoded concat: render each span accurately (seeked, in
         // parallel), then join the finished segments with a stream copy.
         let directory = tempfile::tempdir()?;
@@ -886,10 +951,10 @@ pub fn render_with_progress(
             audio_stream_count: options.audio_outputs(),
             ..options.clone()
         };
-        ffmpeg_args_with_chapters(
+        native_ffmpeg_args(
             &plan,
             input,
-            output,
+            &staged,
             &join_options,
             Some(list_file.path()),
             chapter_path,
@@ -899,15 +964,16 @@ pub fn render_with_progress(
             list_file.write_all(concat_list(&plan, input).as_bytes())?;
             list_file.flush()?;
         }
-        ffmpeg_args_with_chapters(
+        native_ffmpeg_args(
             &plan,
             input,
-            output,
+            &staged,
             &options,
             Some(list_file.path()),
             chapter_path,
         )
     };
+    let _filter = stage_large_filter(&mut args)?;
     let single_run = plan.strategy == RenderStrategy::FilterScript || options.copy;
     match progress {
         Some(report) if single_run => {
@@ -927,10 +993,66 @@ pub fn render_with_progress(
         }
         _ => run_ffmpeg(&ffmpeg, &args, None)?,
     }
+    staged.persist(destination).map_err(|error| error.error)?;
     Ok(RenderOutcome {
         strategy: plan.strategy,
         warnings,
     })
+}
+
+fn check_destination(input: &Path, output: &Path) -> Result<(), RenderError> {
+    if let Ok(existing) = output.canonicalize() {
+        if input.canonicalize()? == existing {
+            return Err(RenderError::InvalidOptions(
+                "input and output are the same file".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn write_chapter_file(chapters: &[ChapterInfo]) -> io::Result<Option<NamedTempFile>> {
+    if chapters.is_empty() {
+        return Ok(None);
+    }
+    let mut file = NamedTempFile::new()?;
+    file.write_all(ffmetadata_chapters(chapters).as_bytes())?;
+    file.flush()?;
+    Ok(Some(file))
+}
+
+fn stage_render_destination(destination: &Path) -> io::Result<tempfile::TempPath> {
+    // Render beside the destination so publishing the completed file is a
+    // same-filesystem rename. A failed ffmpeg run leaves any old file intact.
+    let suffix = destination
+        .extension()
+        .map(|ext| {
+            let mut suffix = std::ffi::OsString::from(".");
+            suffix.push(ext);
+            suffix
+        })
+        .unwrap_or_default();
+    tempfile::Builder::new()
+        .suffix(&suffix)
+        .tempfile_in(destination.parent().unwrap_or_else(|| Path::new(".")))
+        .map(NamedTempFile::into_temp_path)
+}
+
+fn stage_large_filter(args: &mut [OsString]) -> io::Result<Option<NamedTempFile>> {
+    let Some(index) = args.iter().position(|arg| arg == "-filter_complex") else {
+        return Ok(None);
+    };
+    // Windows limits the entire UTF-16 command line to 32,767 characters.
+    // FFmpeg's -/ syntax reads the option value from a file.
+    if args[index + 1].len() <= 8_192 {
+        return Ok(None);
+    }
+    let mut file = NamedTempFile::new()?;
+    file.write_all(args[index + 1].as_encoded_bytes())?;
+    file.flush()?;
+    args[index] = "-/filter_complex".into();
+    file.path().as_os_str().clone_into(&mut args[index + 1]);
+    Ok(Some(file))
 }
 
 /// Fills in the probed stream layout and collects the resulting warnings.
@@ -1010,7 +1132,7 @@ fn encode_segments(
     let count = plan.segments.len();
     let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
-    let failed = AtomicBool::new(false);
+    let failed = Arc::new(AtomicBool::new(false));
     let first_error: Mutex<Option<RenderError>> = Mutex::new(None);
     let encoded: Mutex<Vec<f64>> = Mutex::new(vec![0.0; count]);
     let report = |index: usize, seconds: f64| {
@@ -1039,19 +1161,19 @@ fn encode_segments(
                     }
                     let segment = &plan.segments[index];
                     let span = (segment.end - segment.start).to_f64();
-                    let args = segment_args(segment, input, &paths[index], options);
+                    let mut args = native_segment_args(segment, input, &paths[index], options);
                     let on_time = |seconds: f64| report(index, seconds.min(span));
-                    let result = if progress.is_some() {
-                        run_ffmpeg(ffmpeg, &args, Some(&on_time))
-                    } else {
-                        run_ffmpeg(ffmpeg, &args, None)
-                    };
+                    let on_time = progress.is_some().then_some(&on_time as &dyn Fn(f64));
+                    let result = (|| {
+                        let _filter = stage_large_filter(&mut args)?;
+                        run_ffmpeg_with_cancel(ffmpeg, &args, on_time, Some(&failed))
+                    })();
                     if let Err(error) = result {
-                        failed.store(true, Ordering::SeqCst);
                         first_error
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .get_or_insert(error);
+                        failed.store(true, Ordering::Release);
                         break;
                     }
                     done.fetch_add(1, Ordering::SeqCst);
@@ -1069,53 +1191,89 @@ fn encode_segments(
 /// Runs ffmpeg, optionally streaming `-progress` output time to `on_time`.
 fn run_ffmpeg(
     ffmpeg: &Path,
-    args: &[String],
+    args: &[OsString],
     on_time: Option<&dyn Fn(f64)>,
+) -> Result<(), RenderError> {
+    run_ffmpeg_with_cancel(ffmpeg, args, on_time, None)
+}
+
+fn run_ffmpeg_with_cancel(
+    ffmpeg: &Path,
+    args: &[OsString],
+    on_time: Option<&dyn Fn(f64)>,
+    stop: Option<&Arc<AtomicBool>>,
+) -> Result<(), RenderError> {
+    let result = run_ffmpeg_once(ffmpeg, args, on_time, stop.cloned());
+    if let Err(RenderError::ProcessFailed { stderr, .. }) = &result {
+        if let Some(legacy) = legacy_filter_args(args, stderr) {
+            return run_ffmpeg_once(ffmpeg, &legacy, on_time, stop.cloned());
+        }
+    }
+    result
+}
+
+fn legacy_filter_args(args: &[OsString], stderr: &str) -> Option<Vec<OsString>> {
+    let unsupported = stderr.contains("Unrecognized option '/filter_complex'");
+    let index = args.iter().position(|arg| arg == "-/filter_complex")?;
+    if !unsupported {
+        return None;
+    }
+    // Old FFmpeg versions implement only the dedicated graph-file flag.
+    let mut legacy = args.to_vec();
+    legacy[index] = "-filter_complex_script".into();
+    Some(legacy)
+}
+
+fn run_ffmpeg_once(
+    ffmpeg: &Path,
+    args: &[OsString],
+    on_time: Option<&dyn Fn(f64)>,
+    stop: Option<Arc<AtomicBool>>,
 ) -> Result<(), RenderError> {
     let spawn_error = |source| RenderError::Spawn {
         tool: "ffmpeg".to_owned(),
         source,
     };
-    let Some(on_time) = on_time else {
-        let result = Command::new(ffmpeg)
-            .args(args)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(spawn_error)?;
-        return finish(result.status, &String::from_utf8_lossy(&result.stderr));
-    };
-    let mut child = Command::new(ffmpeg)
-        .args(["-progress", "pipe:2", "-nostats"])
+    let mut command = Command::new(ffmpeg);
+    if on_time.is_some() {
+        command.args(["-progress", "pipe:2", "-nostats"]);
+    }
+    let mut child = command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(spawn_error)?;
-    let mut errors = String::new();
-    if let Some(stderr) = child.stderr.take() {
-        for line in BufReader::new(stderr).lines() {
-            let line = line?;
-            match progress_value(&line) {
-                Some(("out_time_us", value)) => {
-                    if let Ok(micros) = value.parse::<i64>() {
-                        #[allow(
-                            clippy::cast_precision_loss,
-                            reason = "output times are far below 2^53 microseconds"
-                        )]
-                        on_time(micros.max(0) as f64 / 1_000_000.0);
-                    }
+    let mut stderr = BufReader::new(child.stderr.take().expect("stderr was piped"));
+    let mut deadline = Deadline::watch_until(child, MEDIA_TIMEOUT, stop);
+    let mut errors = Vec::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if (&mut stderr).take(8192).read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        let progress = on_time.zip(std::str::from_utf8(&line).ok().and_then(progress_value));
+        match progress {
+            Some((on_time, ("out_time_us", value))) => {
+                if let Ok(micros) = value.parse::<i64>() {
+                    #[allow(
+                        clippy::cast_precision_loss,
+                        reason = "output times are far below 2^53 microseconds"
+                    )]
+                    on_time(micros.max(0) as f64 / 1_000_000.0);
                 }
-                Some(_) => {}
-                None => {
-                    errors.push_str(&line);
-                    errors.push('\n');
-                }
+            }
+            Some(_) => {}
+            None => {
+                let length = line.len().min(DIAGNOSTIC_LIMIT - errors.len());
+                errors.extend_from_slice(&line[..length]);
             }
         }
     }
-    let status = child.wait()?;
-    finish(status, &errors)
+    let status = deadline.wait()?;
+    finish(status, &String::from_utf8_lossy(&errors))
 }
 
 /// Splits an ffmpeg `-progress` line (`key=value`, key in `[a-z0-9_]`).
@@ -1145,7 +1303,11 @@ fn finish(status: std::process::ExitStatus, stderr: &str) -> Result<(), RenderEr
 pub fn segment_concat_list(paths: &[PathBuf]) -> String {
     let mut out = String::from("ffconcat version 1.0\n");
     for path in paths {
-        let _ = writeln!(out, "file '{}'", concat_path(path));
+        if let Some(path) = checked_concat_path(path) {
+            let _ = writeln!(out, "file '{path}'");
+        } else {
+            return String::from("ffconcat version 1.0\n");
+        }
     }
     out
 }
@@ -1177,6 +1339,100 @@ mod tests {
             frame_rate: Some(FrameRate::new(10, 1).unwrap()),
             overrides: crate::analysis::EditOverrides::default(),
         }
+    }
+
+    #[test]
+    fn requested_workers_still_obey_the_memory_bound() {
+        let options = RenderOptions {
+            parallel_segments: usize::MAX,
+            ..RenderOptions::default()
+        };
+        // Fewer segments may use fewer workers; an arbitrarily large
+        // explicit worker request still cannot exceed the four-process cap.
+        assert_eq!(options.workers(2), 2);
+        assert_eq!(options.workers(1_000), 4);
+    }
+
+    #[test]
+    fn unrepresentable_chapter_boundary_does_not_panic_or_shift_other_chapters() {
+        use crate::analysis::TimeSpan;
+
+        let mut analysis = analyze_samples(&samples(), 16_000, &config(None)).unwrap();
+        let span = |start, end| TimeSpan { start, end };
+        analysis.plan.edits = vec![
+            Edit::Cut {
+                span: span(Rational::ZERO, Rational::new(1, 3).unwrap()),
+            },
+            Edit::Keep {
+                span: span(Rational::new(1, 3).unwrap(), 4.into()),
+            },
+        ];
+        // Subtracting 1/3 from 1 - 1/(2^127-1) requires a wider
+        // denominator, so that cue cannot be represented. The regular
+        // chapter at 2 s still maps to 5/3 s and ends at 11/3 s.
+        let chapter = |start, title: &str| ChapterInfo {
+            start,
+            end: 4.into(),
+            title: Some(title.to_owned()),
+        };
+        let too_precise = Rational::new(i128::MAX - 1, i128::MAX).unwrap();
+        let chapters = [
+            chapter(2.into(), "regular"),
+            chapter(too_precise, "unrepresentable"),
+        ];
+        let result = remap_chapters(&chapters, &analysis.plan);
+        assert_eq!(
+            result,
+            [ChapterInfo {
+                start: Rational::new(5, 3).unwrap(),
+                end: Rational::new(11, 3).unwrap(),
+                title: Some("regular".to_owned()),
+            }]
+        );
+    }
+
+    #[test]
+    fn ffmpeg_accepts_the_file_form_of_a_large_filter_graph() {
+        let Some(ffmpeg) = crate::tool::find("ffmpeg") else {
+            eprintln!("skipping large filter graph test: ffmpeg unavailable");
+            return;
+        };
+        // FFmpeg CLI option-file syntax reads the option from a local file.
+        // https://ffmpeg.org/ffmpeg.html#Options
+        let graph = format!("[0:a]anull[out]{}", " ".repeat(40_000));
+        let mut args = [
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=duration=0.1",
+            "-filter_complex",
+            &graph,
+            "-map",
+            "[out]",
+            "-f",
+            "null",
+            "-",
+        ]
+        .map(OsString::from);
+        let script = stage_large_filter(&mut args).unwrap().unwrap();
+        assert_eq!(args[6], "-/filter_complex");
+        assert_eq!(std::fs::read_to_string(script.path()).unwrap(), graph);
+        run_ffmpeg(&ffmpeg, &args, None).unwrap();
+    }
+
+    #[test]
+    fn legacy_filter_file_flag_is_used_only_for_an_unrecognized_option() {
+        let args = ["-/filter_complex", "graph.txt", "out.mp4"].map(OsString::from);
+        // FFmpeg before the generic -/ option syntax used the dedicated
+        // -filter_complex_script flag. Filter parse and encoder errors do
+        // not indicate that the flag is unavailable.
+        assert_eq!(
+            legacy_filter_args(&args, "Unrecognized option '/filter_complex'.").unwrap(),
+            ["-filter_complex_script", "graph.txt", "out.mp4"]
+        );
+        assert!(legacy_filter_args(&args, "Invalid argument in filter graph").is_none());
     }
 
     /// 1 s speech, 1 s silence, 1 s speech, 1 s silence at 16 kHz.
@@ -1285,6 +1541,40 @@ mod tests {
         assert!(copy_args.windows(2).any(|w| w == ["-c:a", "copy"]));
         assert!(copy_args.windows(2).any(|w| w == ["-safe", "0"]));
         assert!(copy_args.contains(&list.to_string_lossy().into_owned()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_render_arguments_preserve_non_utf8_path_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+
+        // Unix argv preserves these bytes even on systems whose default
+        // filesystem requires UTF-8. No files are needed to test the arguments.
+        let input_bytes = b"/media/tone-\xff.wav";
+        let output_bytes = b"/media/cut-\xfe.wav";
+        let input = Path::new(OsStr::from_bytes(input_bytes));
+        let output = Path::new(OsStr::from_bytes(output_bytes));
+        let segment = RenderSegment {
+            start: Rational::ZERO,
+            end: Rational::ONE,
+            speed: None,
+        };
+        let plan = RenderPlan {
+            segments: vec![segment],
+            strategy: RenderStrategy::FilterScript,
+        };
+        let options = RenderOptions {
+            has_video: false,
+            ..RenderOptions::default()
+        };
+        for args in [
+            native_ffmpeg_args(&plan, input, output, &options, None, None),
+            native_segment_args(&segment, input, output, &options),
+        ] {
+            let input_arg = args.windows(2).find(|pair| pair[0] == "-i").unwrap();
+            assert_eq!(input_arg[1].as_bytes(), input_bytes);
+            assert_eq!(args.last().unwrap().as_bytes(), output_bytes);
+        }
     }
 
     #[test]
@@ -1411,39 +1701,40 @@ mod tests {
             return false;
         }
         let graph = "[1:a]volume='if(between(t,1,2)+between(t,3,4),0,1)':eval=frame[a]";
-        let status = Command::new("ffmpeg")
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-nostdin",
-                "-f",
-                "lavfi",
-                "-i",
-                "testsrc=size=160x120:rate=10:duration=4",
-                "-f",
-                "lavfi",
-                "-i",
-                "sine=frequency=440:sample_rate=48000:duration=4",
-                "-filter_complex",
-                graph,
-                "-map",
-                "0:v:0",
-                "-map",
-                "[a]",
-                "-c:v",
-                "libx264",
-                "-g",
-                "10",
-                "-pix_fmt",
-                "yuv420p",
-                "-c:a",
-                "aac",
-                "-shortest",
-            ])
-            .arg(path)
-            .status()
-            .unwrap();
+        let status = crate::process::test_status(
+            Command::new("ffmpeg")
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-nostdin",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc=size=160x120:rate=10:duration=4",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:sample_rate=48000:duration=4",
+                    "-filter_complex",
+                    graph,
+                    "-map",
+                    "0:V:0",
+                    "-map",
+                    "[a]",
+                    "-c:v",
+                    "libx264",
+                    "-g",
+                    "10",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    "aac",
+                    "-shortest",
+                ])
+                .arg(path),
+        )
+        .unwrap();
         assert!(status.success(), "ffmpeg could not generate the test video");
         true
     }
@@ -1493,27 +1784,28 @@ mod tests {
         let input = directory.path().join("episode.wav");
         let output = directory.path().join("episode-cut.wav");
         let graph = "volume='if(between(t,1,2)+between(t,3,4),0,1)':eval=frame";
-        let status = Command::new("ffmpeg")
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-nostdin",
-                "-f",
-                "lavfi",
-                "-i",
-                "sine=frequency=440:sample_rate=16000:duration=4",
-                "-af",
-                graph,
-                "-ac",
-                "1",
-                "-c:a",
-                "pcm_s16le",
-                "-y",
-            ])
-            .arg(&input)
-            .status()
-            .unwrap();
+        let status = crate::process::test_status(
+            Command::new("ffmpeg")
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-nostdin",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:sample_rate=16000:duration=4",
+                    "-af",
+                    graph,
+                    "-ac",
+                    "1",
+                    "-c:a",
+                    "pcm_s16le",
+                    "-y",
+                ])
+                .arg(&input),
+        )
+        .unwrap();
         assert!(status.success(), "ffmpeg could not generate the test WAV");
 
         let analysis = analyze_file(
@@ -1673,8 +1965,12 @@ mod tests {
         };
         let plan = plan(&analysis, &options);
         let script = filter_script(&plan, &options);
-        assert!(script.contains("[0:a:0]atrim=start=0.000000:end=1.000000"));
-        assert!(script.contains("[0:a:1]atrim=start=2.000000:end=3.000000"));
+        assert!(script.contains(
+            "[0:a:0]aresample=async=1:first_pts=0,apad,atrim=start=0.000000:end=1.000000"
+        ));
+        assert!(script.contains(
+            "[0:a:1]aresample=async=1:first_pts=0,apad,atrim=start=2.000000:end=3.000000"
+        ));
         assert!(script.contains("[v0][a0_0][a0_1][v1][a1_0][a1_1]concat=n=2:v=1:a=2"));
         assert!(script.ends_with("[outv][outa0][outa1]"));
         let args = ffmpeg_args(
@@ -1715,7 +2011,18 @@ mod tests {
             Path::new("/tmp/s.wav"),
             &options,
         );
-        assert!(segment.contains(&"[0:a:0][0:a:1][0:a:2]amix=inputs=3:normalize=0[a]".to_owned()));
+        let graph = segment
+            .windows(2)
+            .find(|pair| pair[0] == "-filter_complex")
+            .unwrap();
+        for stream in 0..3 {
+            // Each input must keep its seek-relative position and pad to
+            // the same one-second tone segment before the streams are mixed.
+            assert!(graph[1].contains(&format!(
+                "[0:a:{stream}]aresample=async=1:first_pts=0,apad=whole_dur=1.000000[a{stream}];"
+            )));
+        }
+        assert!(graph[1].ends_with("[a0][a1][a2]amix=inputs=3:normalize=0[a]"));
         assert!(is_single_audio_container(Path::new("x.WAV")));
         assert!(!is_single_audio_container(Path::new("x.m4a")));
     }
@@ -1736,7 +2043,7 @@ mod tests {
             Some(Path::new("/tmp/list.txt")),
             Some(Path::new("/tmp/chapters.txt")),
         );
-        assert!(args.windows(2).any(|w| w == ["-map", "0:v:0"]));
+        assert!(args.windows(2).any(|w| w == ["-map", "0:V:0"]));
         assert!(args.windows(2).any(|w| w == ["-map", "0:a"]));
         assert!(args.windows(2).any(|w| w == ["-map_chapters", "1"]));
         assert!(

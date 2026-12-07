@@ -1,6 +1,8 @@
 # Improvements 2026-12
 
 Status of the items from the December 2026 review (starting score 6/10).
+See the [independent audit](AUDIT-CODEX-2026-12.md) for subsequent fixes and
+[CONTRIBUTING.md](../CONTRIBUTING.md) for current verification commands.
 Every test listed uses an oracle that is independent of jumpcut: ffprobe and
 ffmpeg's `volumedetect` / `-count_frames`, the OpenTimelineIO adapters,
 hand-derived fixtures with the expected values written in the test, or a
@@ -10,7 +12,7 @@ formula written out in the test (SMPTE drop-frame, frame-grid rationals).
 | --- | --- | --- | --- |
 | 1 | Render every audio stream | DONE | `tests/render_multistream.rs`: `every_audio_stream_survives_render` (filter script), `every_audio_stream_survives_concat_render` (`max_filter_segments = 0`), `single_stream_container_receives_a_mix_of_all_streams`; `render::tests::multi_stream_graph_trims_and_maps_every_audio_stream`, `concat_join_maps_every_audio_stream`, `single_stream_containers_mix_every_audio_stream` |
 | 2 | Source start timecode in exports | DONE | `ffprobe::tests::parses_stream_timecode_tag`, `parses_format_timecode_and_chapters`; `tests/nle_schema.rs::source_timecode_offsets_every_exporter`; CI `nle-oracle` (01:00:00;00 and 10:00:00:00 clips) |
-| 3 | Frame-aligned NLE timelines | PARTIAL | `plan::tests::final_edit_ends_on_the_frame_grid`; `tests/nle_schema.rs::every_fcpxml_time_is_a_whole_frame` (proptest, 5 rates, FCPXML + xmeml + EDL); corrected `analysis::tests::plan_invariants_hold` |
+| 3 | Frame-aligned NLE timelines | DONE | `plan::tests::final_edit_ends_on_the_frame_grid`; `tests/nle_schema.rs::every_fcpxml_time_is_a_whole_frame`, `retimed_nle_exports_keep_whole_frames_and_map_the_original_source`, `timecode_and_retime_use_the_export_grid_in_edl_xmeml_and_otio` |
 | 4 | Seeked, parallel segment encodes | DONE | `render::tests::concat_segments_seek_before_input`; `tests/render_accuracy.rs::seeked_segments_keep_exact_frame_count`; benchmark in `CONTRIBUTING.md` |
 | 5 | README commands and release claim | DONE | `crates/jumpcut/tests/readme_commands.rs::every_readme_command_parses`, `word_splitter_handles_quotes_redirects_and_comments` |
 | 6 | Chapters and subtitles | PARTIAL | `tests/render_streams.rs::chapters_are_remapped_through_the_plan`, `subtitle_cues_are_retimed_or_warned`; `render::tests::chapters_move_through_the_plan` |
@@ -18,7 +20,7 @@ formula written out in the test (SMPTE drop-frame, frame-grid rationals).
 | 8 | Independent NLE oracle in CI | PARTIAL | CI job `nle-oracle`: `ci/check_dtd.sh`, `ci/nle_oracle.sh`, `ci/oracle_nle.py` |
 | 9 | `--keep`, `--cut`, `--invert` | DONE | `plan::tests::forced_keep_overrides_detected_silence`, `forced_cut_removes_speech`, `invert_yields_the_complement_of_kept_spans`, `parses_ranges_in_seconds_and_clock_time`, proptest `kept_and_inverted_spans_tile_the_timeline`; CLI `keep_and_cut_ranges_are_repeatable` |
 | 10 | Preview sparkline and edit list | DONE | `plan::tests::sparkline_reflects_speech_share`; `preview::tests::long_edit_lists_are_truncated` |
-| 11 | Metadata, MSRV, pedantic | DONE | CI job `msrv (1.85)`; CI clippy with `[workspace.lints.clippy] pedantic`; `cargo package -p jumpcut --list` (run locally only) |
+| 11 | Metadata, MSRV, pedantic | DONE | CI job `msrv (1.85)`; CI clippy with `[workspace.lints.clippy] pedantic` |
 | 12 | CI speed and release dry run | DONE | CI `test (ubuntu-latest)` with the cached static ffmpeg; `release.yml` dispatch run 47118258071 |
 
 ## Notes per item
@@ -30,24 +32,18 @@ formula written out in the test (SMPTE drop-frame, frame-grid rationals).
 2. Drop-frame follows the source timecode (a `;` or `.` separator at an NTSC
    rate). `--drop-frame` still forces it. OTIO `source_range` values are
    offset as well as `available_range`, so they stay inside the media range.
-3. **PARTIAL:** cut boundaries and the end of the media are on the frame grid
-   (the plan tiles `[0, floor(duration))` and keeps the real duration in
-   `source_duration`). With `--silent-speed`, the *record* duration of a
-   sped-up span is `source / speed`, which is usually not a whole number of
-   frames (checked: `--silent-speed 3` gives an `asset-clip` duration of
-   `7007/18000s`). Fixing this needs frame-rounded retime durations in the
-   planner, render and every exporter, and is left open.
+3. The video plan covers the whole-frame portion of the media and keeps the
+   exact duration in `source_duration`. FCPXML, xmeml, EDL and OTIO project
+   source and record boundaries, including retimed spans, onto the export
+   frame grid. Timeline JSON retains the plan's exact rational durations.
 4. `-bf 0` was removed: `render_accuracy.rs` (B-frame input, 30 spans) passes
    on ffmpeg 8.1 (Linux), Homebrew (macOS), Chocolatey (Windows) and 9.0.2
    locally. On the maintainer machine a 10-minute 720p clip with 300 spans
    renders in 35.6 s, against 39.6 s for a plain re-encode (limit: 2x).
-5. Top-level `--json` / `--compact` were added, so the documented commands
-   work as written. No tag or release was created: the README now says
-   prebuilt binaries will be published starting with v0.1.0. Every
-   `jumpcut` command in both READMEs was also run on generated media (all 45
-   passed; the `--hw-encoder h264_nvenc` line was skipped because it needs
-   NVIDIA hardware), and `cargo install --git … jumpcut --locked` was run
-   into a scratch root.
+5. Top-level `--json` and `--compact` match the `analyze` subcommand. The
+   test `both_readmes_run_their_media_recipes` executes both READMEs' recipes
+   against generated media. Encoder passthrough is tested without requiring a
+   hardware encoder.
 6. **PARTIAL:** chapters are remapped and written through an ffmetadata
    input. A chapter that starts inside a cut moves to the next kept moment
    instead of being dropped (it then still marks the topic change); it is

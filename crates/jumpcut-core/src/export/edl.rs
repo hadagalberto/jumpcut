@@ -3,10 +3,9 @@
 //! Each retained span becomes one event with source and record in/out points.
 //! Event timecodes use `;` separators and `FCM: DROP FRAME` for 29.97/59.94
 //! material, so the `00:00:59;29 -> 00:01:00;02` boundary is represented
-//! correctly. Sped-up spans carry a comment with their multiplier because
-//! CMX3600 has no portable retime field.
+//! correctly. Sped-up spans carry a motion effect and a speed comment.
 
-use crate::export::{ExportContext, ExportError, PRODUCT_NAME};
+use crate::export::{ExportContext, ExportError, PRODUCT_NAME, invalid_timeline};
 use std::fmt::Write;
 
 /// Renders a CMX3600 edit decision list for `context`.
@@ -23,17 +22,19 @@ pub fn export(context: &ExportContext<'_>) -> Result<String, ExportError> {
     // CMX3600 channel codes: AA/V means video plus two audio channels, while
     // A means audio only on channel 1. Never label an audio-only source A/V.
     let channel_code = if context.has_video { "AA/V" } else { "A" };
-    let mut out = format!(
-        "TITLE: {PRODUCT_NAME} - {}\n{frame_code}\n\n",
-        context.source_name()
-    );
+    let source_name = context.source_name().replace(['\n', '\r'], " ");
+    let mut out = format!("TITLE: {PRODUCT_NAME} - {source_name}\n{frame_code}\n\n");
     // Source columns are media timecode: a camera file that starts at
     // 01:00:00:00 must be referenced from there, or NLEs cannot conform it.
     // Record columns describe the new timeline and start at zero.
-    let offset = context.source_offset();
-    for clip in context.clips() {
-        let source_in = context.timecode(offset + clip.source_start)?.format();
-        let source_out = context.timecode(offset + clip.source_end)?.format();
+    let offset = context.nle_source_offset()?;
+    for clip in context.nle_clips()? {
+        let label = |time| -> Result<String, ExportError> {
+            let time = offset.checked_add(time).ok_or_else(invalid_timeline)?;
+            Ok(context.timecode(time)?.format())
+        };
+        let source_in = label(clip.source_start)?;
+        let source_out = label(clip.source_end)?;
         let record_in = context.timecode(clip.record_start)?.format();
         let record_out = context.timecode(clip.record_end)?.format();
         let _ = writeln!(
@@ -41,7 +42,15 @@ pub fn export(context: &ExportContext<'_>) -> Result<String, ExportError> {
             "{:03}  AX  {channel_code:<6}C       {source_in} {source_out} {record_in} {record_out}",
             clip.index + 1
         );
-        let _ = writeln!(out, "* FROM CLIP NAME: {}", context.source_name());
+        if clip.speed.is_some() {
+            let media_fps = (clip.source_duration() / clip.record_duration()).to_f64()
+                * context.frame_rate.as_rational().to_f64();
+            let _ = writeln!(
+                out,
+                "M2   AX        {media_fps:.1}                 {source_in}"
+            );
+        }
+        let _ = writeln!(out, "* FROM CLIP NAME: {source_name}");
         if let Some(speed) = clip.speed {
             let _ = writeln!(out, "* JUMPCUT SPEED: {speed:.6}x");
         }

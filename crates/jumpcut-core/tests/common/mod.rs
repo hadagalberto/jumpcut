@@ -9,12 +9,12 @@
 use std::path::Path;
 use std::process::Command;
 
+mod subprocess;
+
 /// Whether ffmpeg and ffprobe are installed; prints a skip notice otherwise.
 pub fn tools_available(test: &str) -> bool {
     let available = ["ffmpeg", "ffprobe"].iter().all(|tool| {
-        Command::new(tool)
-            .arg("-version")
-            .output()
+        subprocess::output(Command::new(tool).arg("-version"))
             .is_ok_and(|output| output.status.success())
     });
     if !available {
@@ -25,11 +25,12 @@ pub fn tools_available(test: &str) -> bool {
 
 /// Runs ffmpeg with quiet logging and panics with its stderr on failure.
 pub fn ffmpeg(args: &[&str]) {
-    let output = Command::new("ffmpeg")
-        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"])
-        .args(args)
-        .output()
-        .expect("ffmpeg could not be started");
+    let output = subprocess::output(
+        Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"])
+            .args(args),
+    )
+    .expect("ffmpeg could not be started");
     assert!(
         output.status.success(),
         "ffmpeg {args:?} failed: {}",
@@ -39,12 +40,13 @@ pub fn ffmpeg(args: &[&str]) {
 
 /// Runs ffprobe and returns its standard output.
 pub fn ffprobe(args: &[&str], path: &Path) -> String {
-    let output = Command::new("ffprobe")
-        .args(["-v", "error"])
-        .args(args)
-        .arg(path)
-        .output()
-        .expect("ffprobe could not be started");
+    let output = subprocess::output(
+        Command::new("ffprobe")
+            .args(["-v", "error"])
+            .args(args)
+            .arg(path),
+    )
+    .expect("ffprobe could not be started");
     assert!(
         output.status.success(),
         "ffprobe failed: {}",
@@ -68,17 +70,18 @@ pub fn stream_types(path: &Path) -> Vec<String> {
 /// Mean volume in dBFS of one audio stream over `[start, start + duration)`,
 /// measured with ffmpeg's `volumedetect` filter.
 pub fn mean_volume(path: &Path, stream: usize, start: f64, duration: f64) -> f64 {
-    let output = Command::new("ffmpeg")
-        .args(["-hide_banner", "-nostdin", "-ss"])
-        .arg(format!("{start}"))
-        .arg("-t")
-        .arg(format!("{duration}"))
-        .arg("-i")
-        .arg(path)
-        .args(["-map", &format!("0:a:{stream}"), "-af", "volumedetect"])
-        .args(["-f", "null", "-"])
-        .output()
-        .expect("ffmpeg could not be started");
+    let output = subprocess::output(
+        Command::new("ffmpeg")
+            .args(["-hide_banner", "-nostdin", "-ss"])
+            .arg(format!("{start}"))
+            .arg("-t")
+            .arg(format!("{duration}"))
+            .arg("-i")
+            .arg(path)
+            .args(["-map", &format!("0:a:{stream}"), "-af", "volumedetect"])
+            .args(["-f", "null", "-"]),
+    )
+    .expect("ffmpeg could not be started");
     let stderr = String::from_utf8_lossy(&output.stderr);
     let line = stderr
         .lines()

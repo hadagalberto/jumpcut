@@ -27,14 +27,14 @@ impl SilenceRegion {
     }
 }
 
-fn region_span(frames: &[AudioFrame], first: usize, end: usize) -> SilenceRegion {
+fn region_span(frames: &[AudioFrame], first: usize, end: usize) -> Option<SilenceRegion> {
     let last = &frames[end - 1];
-    SilenceRegion {
+    Some(SilenceRegion {
         first_frame: first,
         end_frame: end,
         start: frames[first].start,
-        end: last.start + last.window_duration,
-    }
+        end: last.start.checked_add(last.window_duration)?,
+    })
 }
 
 /// Finds silent regions using a two-level hysteresis state machine.
@@ -43,11 +43,22 @@ fn region_span(frames: &[AudioFrame], first: usize, end: usize) -> SilenceRegion
 /// falls below [`DetectionThresholds::silence_dbfs`] and closes only when a
 /// frame rises above [`DetectionThresholds::speech_dbfs`]. A region still open
 /// at the end of the input is closed at the final frame's window end.
+///
+/// # Panics
+///
+/// Panics if the end of a measurement window is unrepresentable.
 #[must_use]
 pub fn detect_silences(
     frames: &[AudioFrame],
     thresholds: DetectionThresholds,
 ) -> Vec<SilenceRegion> {
+    try_detect_silences(frames, thresholds).expect("silence region timing overflow")
+}
+
+pub(super) fn try_detect_silences(
+    frames: &[AudioFrame],
+    thresholds: DetectionThresholds,
+) -> Option<Vec<SilenceRegion>> {
     let mut regions = Vec::new();
     let mut in_silence = false;
     let mut first = 0_usize;
@@ -59,14 +70,14 @@ pub fn detect_silences(
                 first = index;
             }
         } else if frame.rms_dbfs > thresholds.speech_dbfs {
-            regions.push(region_span(frames, first, index));
+            regions.push(region_span(frames, first, index)?);
             in_silence = false;
         }
     }
     if in_silence {
-        regions.push(region_span(frames, first, frames.len()));
+        regions.push(region_span(frames, first, frames.len())?);
     }
-    regions
+    Some(regions)
 }
 
 #[cfg(test)]

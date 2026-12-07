@@ -19,6 +19,85 @@ use jumpcut_core::{
 };
 
 #[test]
+fn default_webm_render_uses_compatible_video_and_audio_codecs() {
+    let directory = tempfile::tempdir().unwrap();
+    let input = directory.path().join("source.mp4");
+    let output = directory.path().join("cut.webm");
+    common::ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=64x64:rate=10:duration=1",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=sample_rate=48000:duration=1",
+        "-c:v",
+        "libx264",
+        "-c:a",
+        "aac",
+        input.to_str().unwrap(),
+    ]);
+    let analysis = analyze_file(
+        &input,
+        StreamSelection::Single(0),
+        DecodeOptions::default(),
+        AnalysisConfig::default(),
+    )
+    .unwrap();
+    render(&input, &output, &analysis, &RenderOptions::default()).unwrap();
+    // WebM supports VP9 video and Opus audio, whereas H.264 is not
+    // a WebM video codec. https://www.webmproject.org/docs/container/
+    let info = jumpcut_core::probe_file(&output).unwrap();
+    assert_eq!(info.video.unwrap().codec, "vp9");
+    assert_eq!(info.audio[0].codec, "opus");
+    assert_eq!(common::video_frame_count(&output), 10);
+}
+
+#[test]
+fn renderer_opens_the_exact_native_source_path() {
+    use std::ffi::OsStr;
+    #[cfg(target_os = "linux")]
+    use std::os::unix::ffi::OsStrExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let wav = directory.path().join("tone.wav");
+    common::ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "aevalsrc=0.25*sin(2*PI*500*t):d=1",
+        wav.to_str().unwrap(),
+    ]);
+    let assert_tone_renders = |name: &OsStr| {
+        let input = directory.path().join(name);
+        std::fs::copy(&wav, &input).unwrap();
+        let output = input.with_extension("cut.wav");
+        let analysis = analyze_file(
+            &input,
+            StreamSelection::Single(0),
+            DecodeOptions::default(),
+            AnalysisConfig::default(),
+        )
+        .unwrap();
+        render(&input, &output, &analysis, &RenderOptions::default()).unwrap();
+        // A quarter-amplitude sine has RMS 0.25/sqrt(2), or -15.05 dBFS.
+        let volume = common::mean_volume(&output, 0, 0.2, 0.5);
+        assert!(
+            (-16.0..=-14.0).contains(&volume),
+            "{input:?}: {volume} dBFS"
+        );
+    };
+    assert_tone_renders(OsStr::new("-tone cafe\u{301} '音'.wav"));
+
+    // APFS requires valid UTF-8 when creating a file. The Linux CI
+    // filesystem can also exercise a filename with arbitrary bytes.
+    // https://developer.apple.com/library/archive/documentation/FileManagement/Conceptual/APFS_Guide/FAQ/FAQ.html
+    #[cfg(target_os = "linux")]
+    assert_tone_renders(OsStr::from_bytes(b"tone-\xff.wav"));
+}
+
+#[test]
 fn seeked_segments_keep_exact_frame_count() {
     if !common::tools_available("seeked_segments_keep_exact_frame_count") {
         return;
@@ -190,4 +269,56 @@ fn progress_reports_every_segment_and_completes() {
             "{strategy} never reached 100 %: {seen:?}"
         );
     }
+}
+
+#[test]
+fn failed_render_preserves_existing_content_and_copy_cannot_replace_its_source() {
+    if !common::tools_available(
+        "failed_render_preserves_existing_content_and_copy_cannot_replace_its_source",
+    ) {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let input = directory.path().join("source.mp4");
+    let output = directory.path().join("existing.mp4");
+    common::ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=size=32x32:rate=25:duration=1",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=duration=1",
+        "-c:v",
+        "libx264",
+        "-c:a",
+        "aac",
+        input.to_str().unwrap(),
+    ]);
+    let analysis = analyze_file(
+        &input,
+        StreamSelection::Single(0),
+        DecodeOptions::default(),
+        AnalysisConfig::default(),
+    )
+    .unwrap();
+    let old_content = b"an existing synthetic file";
+    std::fs::write(&output, old_content).unwrap();
+    let invalid = RenderOptions {
+        encoder: Some("jumpcut-nonexistent-encoder".to_owned()),
+        ..RenderOptions::default()
+    };
+    assert!(render(&input, &output, &analysis, &invalid).is_err());
+    assert_eq!(std::fs::read(&output).unwrap(), old_content);
+    let original = std::fs::read(&input).unwrap();
+    let copy = RenderOptions {
+        copy: true,
+        ..RenderOptions::default()
+    };
+    // FFmpeg receives a concat file, so without Jumpcut's check the input
+    // appears to be different from the output.
+    let error = render(&input, &input, &analysis, &copy).unwrap_err();
+    assert!(error.to_string().contains("same file"));
+    assert_eq!(std::fs::read(&input).unwrap(), original);
 }

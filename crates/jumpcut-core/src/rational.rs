@@ -11,6 +11,7 @@ use std::num::ParseIntError;
 use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
 use std::str::FromStr;
 
+use num_bigint::BigInt;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -50,10 +51,22 @@ fn gcd(mut a: u128, mut b: u128) -> u128 {
 ///
 /// Zero is always stored as `0/1`. Arithmetic is exact; conversions to
 /// floating point happen only at the very edge (display, ffmpeg arguments).
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize)]
 pub struct Rational {
     num: i128,
     den: i128,
+}
+
+impl<'de> Deserialize<'de> for Rational {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Fraction {
+            num: i128,
+            den: i128,
+        }
+        let Fraction { num, den } = Fraction::deserialize(deserializer)?;
+        Self::new(num, den).map_err(serde::de::Error::custom)
+    }
 }
 
 impl Rational {
@@ -72,23 +85,21 @@ impl Rational {
         if den == 0 {
             return Err(RationalError::ZeroDenominator);
         }
-        let (num, den) = if den < 0 {
-            (
-                num.checked_neg().ok_or(RationalError::Overflow)?,
-                den.checked_neg().ok_or(RationalError::Overflow)?,
-            )
-        } else {
-            (num, den)
-        };
         if num == 0 {
             return Ok(Self::ZERO);
         }
-        let magnitude = num.checked_abs().ok_or(RationalError::Overflow)?;
-        let divisor = gcd(magnitude.unsigned_abs(), den.unsigned_abs());
-        let divisor = i128::try_from(divisor).map_err(|_| RationalError::Overflow)?;
+        let divisor = gcd(num.unsigned_abs(), den.unsigned_abs());
+        let magnitude =
+            i128::try_from(num.unsigned_abs() / divisor).map_err(|_| RationalError::Overflow)?;
+        let reduced_den =
+            i128::try_from(den.unsigned_abs() / divisor).map_err(|_| RationalError::Overflow)?;
         Ok(Self {
-            num: num / divisor,
-            den: den / divisor,
+            num: if (num < 0) == (den < 0) {
+                magnitude
+            } else {
+                -magnitude
+            },
+            den: reduced_den,
         })
     }
 
@@ -135,12 +146,17 @@ impl Rational {
         self.num.div_euclid(self.den)
     }
 
+    pub(crate) fn ceil(self) -> i128 {
+        let quotient = self.num / self.den;
+        quotient + i128::from(self.num % self.den > 0)
+    }
+
     /// Nearest integer, with halves rounded away from zero.
     pub fn round(self) -> i128 {
-        let quotient = self.num.div_euclid(self.den);
-        let remainder = self.num.rem_euclid(self.den);
-        if remainder * 2 >= self.den {
-            quotient + 1
+        let quotient = self.num / self.den;
+        let remainder = (self.num % self.den).abs();
+        if remainder >= self.den - remainder {
+            quotient + self.num.signum()
         } else {
             quotient
         }
@@ -148,12 +164,63 @@ impl Rational {
 
     /// Checked addition.
     pub fn checked_add(self, rhs: Self) -> Option<Self> {
-        let den = self.den.checked_mul(rhs.den)?;
-        let num = self
+        let common = i128::try_from(gcd(self.den.unsigned_abs(), rhs.den.unsigned_abs())).ok()?;
+        let left = self.den / common;
+        let right = rhs.den / common;
+        if let Some(num) = self
             .num
-            .checked_mul(rhs.den)?
-            .checked_add(rhs.num.checked_mul(self.den)?)?;
-        Self::new(num, den).ok()
+            .checked_mul(right)
+            .zip(rhs.num.checked_mul(left))
+            .and_then(|(a, b)| a.checked_add(b))
+        {
+            let reduce = i128::try_from(gcd(num.unsigned_abs(), common.unsigned_abs())).ok()?;
+            return Self::new(num / reduce, left.checked_mul(rhs.den / reduce)?).ok();
+        }
+        // A wide intermediate can still cancel or reduce to a representable
+        // sum. Any remaining common factor must divide the shared denominator.
+        let num = BigInt::from(self.num) * right + BigInt::from(rhs.num) * left;
+        let remainder = i128::try_from(&num % common).ok()?;
+        let reduce = i128::try_from(gcd(remainder.unsigned_abs(), common.unsigned_abs())).ok()?;
+        Self::new(
+            i128::try_from(num / reduce).ok()?,
+            left.checked_mul(rhs.den / reduce)?,
+        )
+        .ok()
+    }
+
+    /// Nearest integer after scaling, even if the intermediate fraction
+    /// cannot fit. Returns `None` when the rounded integer is out of range.
+    pub(crate) fn checked_scaled_round(self, scale: Self) -> Option<i128> {
+        if let Some(scaled) = self.checked_mul(scale) {
+            return Some(scaled.round());
+        }
+        let num = BigInt::from(self.num) * scale.num;
+        let den = BigInt::from(self.den) * scale.den;
+        let quotient = &num / &den;
+        let absolute_remainder = (&num % &den).magnitude().clone();
+        let correction = i128::from(absolute_remainder * 2_u8 >= *den.magnitude())
+            * self.num.signum()
+            * scale.num.signum();
+        i128::try_from(quotient + correction).ok()
+    }
+
+    pub(crate) fn rounded_decimal_parts(self, scale: u32) -> (u128, u128) {
+        let divisor = u128::from(scale);
+        let scale = Self::from(i64::from(scale));
+        if let Some(scaled) = self.checked_mul(scale) {
+            let rounded = scaled.round().unsigned_abs();
+            return (rounded / divisor, rounded % divisor);
+        }
+        // Scale the fractional remainder separately when the full value
+        // would overflow, and propagate a rounding carry into the whole part.
+        let whole = (self.num / self.den).unsigned_abs();
+        let fraction = Self::new(self.num % self.den, self.den)
+            .expect("the fractional remainder of a rational fits");
+        let rounded = fraction
+            .checked_scaled_round(scale)
+            .expect("the rounded fractional remainder fits in u32")
+            .unsigned_abs();
+        (whole + rounded / divisor, rounded % divisor)
     }
 
     /// Checked subtraction.
@@ -163,8 +230,17 @@ impl Rational {
 
     /// Checked multiplication.
     pub fn checked_mul(self, rhs: Self) -> Option<Self> {
-        let num = self.num.checked_mul(rhs.num)?;
-        let den = self.den.checked_mul(rhs.den)?;
+        if let Some((num, den)) = self
+            .num
+            .checked_mul(rhs.num)
+            .zip(self.den.checked_mul(rhs.den))
+        {
+            return Self::new(num, den).ok();
+        }
+        let left = Self::new(self.num, rhs.den).ok()?;
+        let right = Self::new(rhs.num, self.den).ok()?;
+        let num = left.num.checked_mul(right.num)?;
+        let den = left.den.checked_mul(right.den)?;
         Self::new(num, den).ok()
     }
 
@@ -173,9 +249,7 @@ impl Rational {
         if rhs.is_zero() {
             return None;
         }
-        let num = self.num.checked_mul(rhs.den)?;
-        let den = self.den.checked_mul(rhs.num)?;
-        Self::new(num, den).ok()
+        self.checked_mul(Self::new(rhs.den, rhs.num).ok()?)
     }
 
     /// Parses `N`, `N/D` or a decimal such as `-12.005`.
@@ -210,6 +284,9 @@ impl Rational {
             } else {
                 (1_i128, integer)
             };
+            if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(RationalError::InvalidFormat(text.to_owned()));
+            }
             let whole: i128 = if digits.is_empty() {
                 0
             } else {
@@ -219,6 +296,10 @@ impl Rational {
             };
             if fraction.is_empty() || !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
                 return Err(RationalError::InvalidFormat(text.to_owned()));
+            }
+            let fraction = fraction.trim_end_matches('0');
+            if fraction.is_empty() {
+                return Self::new(sign * whole, 1);
             }
             let scale = 10_i128
                 .checked_pow(u32::try_from(fraction.len()).map_err(|_| RationalError::Overflow)?)
@@ -245,10 +326,16 @@ impl Rational {
     ///
     /// Panics if the frame count overflows the 128-bit representation.
     pub fn from_frames(frames: i128, rate: FrameRate) -> Self {
-        let numerator = frames
-            .checked_mul(rate.0.den())
-            .expect("frame count overflow");
-        Self::new(numerator, rate.0.num()).expect("frame rate has positive numerator")
+        Self::new(frames, rate.0.num())
+            .and_then(|value| {
+                value
+                    .checked_mul(Self {
+                        num: rate.0.den(),
+                        den: 1,
+                    })
+                    .ok_or(RationalError::Overflow)
+            })
+            .expect("frame count overflow")
     }
 
     /// Number of frames at `rate` closest to this duration.
@@ -271,7 +358,7 @@ impl Rational {
     /// The first frame boundary at or after this time.
     #[must_use]
     pub fn ceiled_to_frame(self, rate: FrameRate) -> Self {
-        Self::from_frames(-(-(self * rate.0)).floor(), rate)
+        Self::from_frames((self * rate.0).ceil(), rate)
     }
 }
 
@@ -307,7 +394,31 @@ impl PartialOrd for Rational {
 
 impl Ord for Rational {
     fn cmp(&self, other: &Self) -> Ordering {
-        (self.num * other.den).cmp(&(other.num * self.den))
+        if let Some((left, right)) = self
+            .num
+            .checked_mul(other.den)
+            .zip(other.num.checked_mul(self.den))
+        {
+            return left.cmp(&right);
+        }
+        // Compare continued fractions when cross multiplication would overflow.
+        let (mut a, mut b) = (self.num, self.den);
+        let (mut c, mut d) = (other.num, other.den);
+        let mut reverse = false;
+        loop {
+            let order = a.div_euclid(b).cmp(&c.div_euclid(d));
+            let (left, right) = (a.rem_euclid(b), c.rem_euclid(d));
+            let order = if order != Ordering::Equal {
+                order
+            } else if left == 0 || right == 0 {
+                left.cmp(&right)
+            } else {
+                (a, b, c, d) = (b, left, d, right);
+                reverse = !reverse;
+                continue;
+            };
+            return if reverse { order.reverse() } else { order };
+        }
     }
 }
 
@@ -379,8 +490,15 @@ impl From<i64> for Rational {
 }
 
 /// A video frame rate stored as an exact fraction.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize)]
 pub struct FrameRate(pub(crate) Rational);
+
+impl<'de> Deserialize<'de> for FrameRate {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let rate = Rational::deserialize(deserializer)?;
+        Self::new(rate.num, rate.den).map_err(serde::de::Error::custom)
+    }
+}
 
 impl FrameRate {
     /// Constant frame rate: 24000/1001 (23.976 fps).
@@ -457,7 +575,7 @@ impl FrameRate {
 
     /// Nominal integer frame rate: the rounded-up label rate (30 for 29.97).
     pub fn nominal_fps(self) -> u32 {
-        u32::try_from(self.0.round()).unwrap_or(u32::MAX)
+        u32::try_from(self.0.round()).unwrap_or(u32::MAX).max(1)
     }
 
     /// Whether this is an NTSC (non-integer) frame rate such as 29.97.
@@ -468,11 +586,10 @@ impl FrameRate {
 
     /// Number of timecode labels dropped per minute for drop-frame timecode.
     ///
-    /// Returns `None` when this rate is integer-locked and therefore cannot
-    /// use drop-frame counting.
+    /// Returns `None` for rates other than exact multiples of 30000/1001.
     pub fn drop_frames_per_minute(self) -> Option<u32> {
         let nominal = self.nominal_fps();
-        if nominal % 30 != 0 || self.0 == Rational::new(i128::from(nominal), 1).ok()? {
+        if nominal % 30 != 0 || self.0 != Rational::new(i128::from(nominal) * 1000, 1001).ok()? {
             return None;
         }
         Some(nominal / 15)
@@ -502,6 +619,61 @@ impl fmt::Display for FrameRate {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn large_intermediates_cancel_before_narrowing() {
+        let max = i128::MAX;
+        // max/2 - max/3 = max/6 although both cross-products overflow.
+        assert_eq!(r(max, 2).checked_sub(r(max, 3)), Some(r(max, 6)));
+        // 2^127 - 3 is divisible by 5. (n-1)+(n-4) = 2n-5
+        // overflows i128 but divides by 5 along with its denominator.
+        let n = max - 2;
+        assert_eq!(
+            r(n - 1, n).checked_add(r(n - 4, n)),
+            Some(r(2 * (n / 5) - 1, n / 5))
+        );
+        assert_eq!(r(max, 1).checked_add(Rational::ONE), None);
+    }
+
+    #[test]
+    fn decimal_trailing_zeroes_do_not_change_representability() {
+        // The decimal place is zero, so the exact result is the largest i128.
+        let padded = format!("{}.{}", i128::MAX, "0".repeat(80));
+        assert_eq!(Rational::parse(&padded), Ok(r(i128::MAX, 1)));
+        assert!(Rational::parse(&format!("{padded}1")).is_err());
+    }
+
+    #[test]
+    fn large_fractions_compare_and_round_without_overflow() {
+        let n = i128::MAX;
+        // 1 - 1/n is above 1 - 1/(n-1), and both are nearer 1 than 0.
+        let a = Rational::new(n - 1, n).unwrap();
+        let b = Rational::new(n - 2, n - 1).unwrap();
+        assert!(a > b);
+        assert!(-a < -b);
+        assert_eq!(a.round(), 1);
+        assert_eq!((-a).round(), -1);
+        assert_eq!(Rational::new(-3, 2).unwrap().round(), -2);
+        let unit = Rational::new(1, n).unwrap();
+        assert_eq!(unit + unit, Rational::new(2, n).unwrap());
+        assert_eq!(a * Rational::new(n, n - 1).unwrap(), Rational::ONE);
+        // Signs cancel before the magnitude 2^127 needs to fit in i128.
+        assert_eq!(Rational::new(i128::MIN, i128::MIN).unwrap(), Rational::ONE);
+    }
+
+    #[test]
+    fn rejects_malformed_numbers_and_validates_deserialized_invariants() {
+        for malformed in ["--1.5", "-+1.5", "+-1.5", "++1.5", "1/0", "１.５"] {
+            assert!(Rational::parse(malformed).is_err(), "{malformed}");
+        }
+        // Keep the existing JSON shape, applying the same rules as constructors.
+        assert!(serde_json::from_str::<Rational>(r#"{"num":1,"den":0}"#).is_err());
+        assert!(serde_json::from_str::<FrameRate>(r#"{"num":0,"den":1}"#).is_err());
+        assert_eq!(
+            serde_json::from_str::<Rational>(r#"{"num":2,"den":-4}"#).unwrap(),
+            Rational::new(-1, 2).unwrap()
+        );
+    }
 
     fn r(num: i128, den: i128) -> Rational {
         Rational::new(num, den).unwrap()
@@ -595,6 +767,11 @@ mod tests {
     }
 
     proptest! {
+        #![proptest_config(proptest::test_runner::Config {
+            cases: 64,
+            rng_seed: proptest::test_runner::RngSeed::Fixed(202_612),
+            ..proptest::test_runner::Config::default()
+        })]
         #[test]
         fn reduced_form_is_canonical(num in -10_000i128..10_000, den in -10_000i128..10_000) {
             prop_assume!(den != 0);

@@ -6,6 +6,44 @@ semantic versioning.
 
 ## [Unreleased]
 
+### CLI diagnostics and contributor workflow
+
+- Report missing render destinations before reading media. Expected CLI
+  failures retain the underlying reason and exit nonzero without a backtrace.
+  Probe, analysis, render and export errors identify the operation or path.
+- Update both READMEs and exercise their examples on synthetic media. Clarify
+  FFmpeg setup, stream copy, codec defaults and timeline timecodes.
+- Document contributor setup, workspace layout, offline export checks and the
+  opt-in performance check. Run the all-target type check and a benchmark
+  smoke test in CI.
+- Extend regression coverage for invalid CLI inputs, mixed-rate timeline
+  exports, ffprobe duration fallback and stream copy into single-track audio.
+
+### Correctness and security
+
+- Keep delayed and short audio tracks aligned when rendering seeked
+  segments, preserve native source filenames on Unix, and use VP9 for WebM
+  when no video encoder is specified.
+- Support measurement windows shorter than the hop. File analysis combines
+  tracks in chunks, and invalid or unrepresentable edit timings return an
+  analysis error.
+- Project source timecodes and clip boundaries onto the NLE export frame
+  grid, including when the source and export rates differ.
+- Use native Windows executables for FFmpeg and ffprobe. Replace the yanked
+  `pin-project-lite` lockfile entry.
+- `PcmDecoder::read_all` and `decode_all` return
+  `DecodeError::ChunkTooLarge` above 64 Mi samples (256 MiB of PCM).
+  The streaming decoder supports recordings beyond this limit.
+
+### Fixed in the independent audit
+
+- Apply asymmetric margins on the documented sides of speech, join kept
+  spans across short silences, and honour explicit cuts during speed-ups.
+- Use exact stream duration ticks, align delayed audio and combine tracks of
+  different lengths. Keep NLE retime boundaries on the record frame grid.
+- Bound media subprocess deadlines and captured output. Preserve existing
+  destinations when rendering fails, and reject exporting over the input.
+
 ### Improvements (2026-12 review)
 
 See [docs/IMPROVEMENTS-2026-12.md](docs/IMPROVEMENTS-2026-12.md) for the item

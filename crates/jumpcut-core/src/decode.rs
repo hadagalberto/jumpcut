@@ -7,12 +7,15 @@
 use std::ffi::OsStr;
 use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{ChildStdout, Command, Stdio};
 use std::thread::{self, JoinHandle};
 
 use thiserror::Error;
 
+use crate::process::{DIAGNOSTIC_LIMIT, Deadline, MEDIA_TIMEOUT, drain};
 use crate::tool;
+
+const MAX_COLLECTED_SAMPLES: usize = 64 * 1024 * 1024;
 
 /// Decoding parameters for [`PcmDecoder`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -81,15 +84,16 @@ pub enum DecodeError {
     /// The decoder was already consumed by `finish`.
     #[error("PCM decoder has already been finished")]
     AlreadyFinished,
-    /// A chunk size overflowed the byte count.
-    #[error("requested PCM chunk size is too large")]
+    /// A chunk size overflowed the byte count or a whole-file read exceeded
+    /// its memory limit.
+    #[error("PCM sample count is too large for a single allocation; read in chunks")]
     ChunkTooLarge,
 }
 
 /// A live ffmpeg process streaming mono/stereo `f32` samples on stdout.
 #[derive(Debug)]
 pub struct PcmDecoder {
-    child: Child,
+    child: Option<Deadline>,
     stdout: Option<BufReader<ChildStdout>>,
     stderr_thread: Option<JoinHandle<String>>,
     options: DecodeOptions,
@@ -111,26 +115,49 @@ impl PcmDecoder {
     }
 
     fn spawn_with(tool: &OsStr, input: &Path, options: DecodeOptions) -> Result<Self, DecodeError> {
+        Self::spawn_impl(tool, input, options, false)
+    }
+
+    pub(crate) fn spawn_aligned(input: &Path, options: DecodeOptions) -> Result<Self, DecodeError> {
+        Self::spawn_impl(OsStr::new("ffmpeg"), input, options, true)
+    }
+
+    fn spawn_impl(
+        tool: &OsStr,
+        input: &Path,
+        options: DecodeOptions,
+        align: bool,
+    ) -> Result<Self, DecodeError> {
         let tool_name = tool.to_string_lossy().into_owned();
         if !input.is_file() {
             return Err(DecodeError::InputNotFound(input.to_path_buf()));
         }
-        if tool::find(&tool_name).is_none() {
-            return Err(DecodeError::ToolMissing { tool: tool_name });
-        }
+        let executable =
+            tool::find_media_tool(&tool_name).ok_or_else(|| DecodeError::ToolMissing {
+                tool: tool_name.clone(),
+            })?;
 
         let map = options.map_argument();
         let channels = options.channels.to_string();
         let sample_rate = options.sample_rate.to_string();
-        let mut child = Command::new(tool)
-            .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
-            .arg(input)
+        let mut command = Command::new(executable);
+        command
             .args([
-                "-map",
-                map.as_str(),
-                "-vn",
-                "-sn",
-                "-dn",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-protocol_whitelist",
+                "file",
+                "-i",
+            ])
+            .arg(std::path::absolute(input)?)
+            .args(["-map", map.as_str(), "-vn", "-sn", "-dn"]);
+        if align {
+            command.args(["-af", "aresample=async=1:first_pts=0"]);
+        }
+        let mut child = command
+            .args([
                 "-ac",
                 channels.as_str(),
                 "-ar",
@@ -152,17 +179,24 @@ impl PcmDecoder {
             })?;
 
         let stdout = BufReader::new(child.stdout.take().expect("stdout was piped"));
-        let mut stderr = child.stderr.take().expect("stderr was piped");
+        let stderr = child.stderr.take().expect("stderr was piped");
         // Draining stderr in a separate thread avoids a deadlock when ffmpeg
         // writes more than a pipe buffer worth of diagnostics.
         let stderr_thread = thread::spawn(move || {
-            let mut text = String::new();
-            let _ = stderr.read_to_string(&mut text);
-            text
+            drain(stderr, DIAGNOSTIC_LIMIT).map_or_else(
+                |error| error.to_string(),
+                |capture| {
+                    let mut text = String::from_utf8_lossy(&capture.bytes).into_owned();
+                    if capture.truncated {
+                        text.push_str("\n[ffmpeg diagnostics truncated]");
+                    }
+                    text
+                },
+            )
         });
 
         Ok(Self {
-            child,
+            child: Some(Deadline::watch(child, MEDIA_TIMEOUT)),
             stdout: Some(stdout),
             stderr_thread: Some(stderr_thread),
             options,
@@ -218,9 +252,12 @@ impl PcmDecoder {
             out.clear();
             return Ok(());
         }
+        // The requested count is an upper bound. Return smaller chunks
+        // instead of allocating an arbitrarily large scratch vector.
         let capacity = max_samples
-            .checked_mul(4)
-            .ok_or(DecodeError::ChunkTooLarge)?;
+            .checked_mul(size_of::<f32>())
+            .ok_or(DecodeError::ChunkTooLarge)?
+            .min(65_536 * size_of::<f32>());
         let Self {
             stdout,
             byte_buffer,
@@ -231,7 +268,10 @@ impl PcmDecoder {
         byte_buffer.resize(capacity, 0);
         let mut filled = 0;
         while filled < capacity {
-            let read = reader.read(&mut byte_buffer[filled..])?;
+            let read = match reader.read(&mut byte_buffer[filled..]) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                result => result?,
+            };
             if read == 0 {
                 break;
             }
@@ -259,7 +299,11 @@ impl PcmDecoder {
     pub fn finish(mut self) -> Result<(), DecodeError> {
         self.finished = true;
         self.stdout.take();
-        let status = self.child.wait()?;
+        let status = self
+            .child
+            .take()
+            .ok_or(DecodeError::AlreadyFinished)?
+            .wait()?;
         let stderr = self.join_stderr();
         if status.success() {
             Ok(())
@@ -284,13 +328,22 @@ impl PcmDecoder {
     /// # Errors
     ///
     /// Propagates any [`DecodeError`] from reading or from the child process.
-    pub fn read_all(mut self) -> Result<Vec<f32>, DecodeError> {
+    /// Returns [`DecodeError::ChunkTooLarge`] above 64 Mi samples (256 MiB of
+    /// PCM). Use [`Self::read_chunk_into`] for longer inputs.
+    pub fn read_all(self) -> Result<Vec<f32>, DecodeError> {
+        self.read_all_with_limit(MAX_COLLECTED_SAMPLES)
+    }
+
+    fn read_all_with_limit(mut self, limit: usize) -> Result<Vec<f32>, DecodeError> {
         let mut samples = Vec::new();
         let mut chunk = Vec::new();
         loop {
             self.read_chunk_into(8_192, &mut chunk)?;
             if chunk.is_empty() {
                 break;
+            }
+            if chunk.len() > limit - samples.len() {
+                return Err(DecodeError::ChunkTooLarge);
             }
             samples.extend_from_slice(&chunk);
         }
@@ -303,10 +356,7 @@ impl Drop for PcmDecoder {
     fn drop(&mut self) {
         self.finished = true;
         self.stdout.take();
-        if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
+        self.child.take();
         let _ = self.join_stderr();
     }
 }
@@ -325,29 +375,44 @@ pub fn decode_all(input: &Path, options: DecodeOptions) -> Result<Vec<f32>, Deco
 mod tests {
     use super::*;
 
+    #[test]
+    fn whole_file_decode_enforces_its_sample_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let wav = make_wav(directory.path(), 0.1);
+        let open = || PcmDecoder::spawn(&wav, DecodeOptions::default()).unwrap();
+        // 0.1 s at 16 kHz yields 1,600 samples. The exact cap succeeds,
+        // and a cap one sample smaller returns an error, never partial PCM.
+        assert_eq!(open().read_all_with_limit(1_600).unwrap().len(), 1_600);
+        assert!(matches!(
+            open().read_all_with_limit(1_599),
+            Err(DecodeError::ChunkTooLarge)
+        ));
+    }
+
     fn ffmpeg_available() -> bool {
         tool::is_available("ffmpeg") && tool::is_available("ffprobe")
     }
 
     fn make_wav(directory: &Path, duration: f64) -> PathBuf {
         let wav = directory.join("tone.wav");
-        let status = Command::new("ffmpeg")
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-nostdin",
-                "-f",
-                "lavfi",
-                "-i",
-                &format!("sine=frequency=440:sample_rate=16000:duration={duration}"),
-                "-ac",
-                "1",
-                "-y",
-            ])
-            .arg(&wav)
-            .status()
-            .unwrap();
+        let status = crate::process::test_status(
+            Command::new("ffmpeg")
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-nostdin",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("sine=frequency=440:sample_rate=16000:duration={duration}"),
+                    "-ac",
+                    "1",
+                    "-y",
+                ])
+                .arg(&wav),
+        )
+        .unwrap();
         assert!(status.success(), "ffmpeg failed to generate the test WAV");
         wav
     }

@@ -6,7 +6,7 @@
 
 use serde_json::{Value, json};
 
-use crate::export::{ExportContext, ExportError, PRODUCT_NAME, file_url};
+use crate::export::{ExportContext, ExportError, PRODUCT_NAME, file_url, invalid_timeline};
 
 /// Builds the source video metadata attached to the OTIO timeline.
 fn video_metadata(context: &ExportContext<'_>) -> Value {
@@ -25,15 +25,15 @@ fn video_metadata(context: &ExportContext<'_>) -> Value {
 ///
 /// # Errors
 ///
-/// Currently infallible, but returns [`ExportError`] for a uniform exporter API.
+/// Returns [`ExportError::Timecode`] for an unrepresentable timeline boundary.
 pub fn export(context: &ExportContext<'_>) -> Result<String, ExportError> {
     let rate = context.frame_rate.as_rational().to_f64();
     let zero = rational_time(0, rate);
     let name = format!("{} - {PRODUCT_NAME}", context.source_name());
-    let source_duration = context.frames(context.analysis.plan.source_duration);
+    let source_duration = context.checked_frames(context.analysis.plan.source_duration)?;
     // Media time starts at the source timecode; OTIO source ranges and the
     // reference's available range are both expressed in media time.
-    let offset = context.frames(context.source_offset());
+    let offset = context.checked_frames(context.nle_source_offset()?)?;
 
     // The OTIO serialized schema puts media references in a keyed map on
     // Clip.2 (`media_references` + `active_media_reference_key`); the singular
@@ -42,13 +42,17 @@ pub fn export(context: &ExportContext<'_>) -> Result<String, ExportError> {
     // track declares its `kind`.
     let mut video = Vec::new();
     let mut audio = Vec::new();
-    for clip in context.clips() {
+    for clip in context.nle_clips()? {
         let clip_name = format!("{} {}", context.source_name(), clip.index + 1);
-        let start = rational_time(offset + context.frames(clip.source_start), rate);
-        let duration = rational_time(context.frames(clip.record_duration()), rate);
+        let source_in = offset
+            .checked_add(context.checked_frames(clip.source_start)?)
+            .ok_or_else(invalid_timeline)?;
+        let start = rational_time(source_in, rate);
+        let duration = rational_time(context.checked_frames(clip.record_duration())?, rate);
         let source_length = rational_time(source_duration, rate);
         let mut effects = Vec::new();
-        if let Some(speed) = clip.speed {
+        if clip.speed.is_some() {
+            let speed = (clip.source_duration() / clip.record_duration()).to_f64();
             effects.push(json!({
                 "OTIO_SCHEMA": "LinearTimeWarp.1",
                 "name": "jumpcut silent speed",
@@ -84,7 +88,9 @@ pub fn export(context: &ExportContext<'_>) -> Result<String, ExportError> {
             },
             "active_media_reference_key": "DEFAULT_MEDIA",
         });
-        video.push(item.clone());
+        if context.has_video {
+            video.push(item.clone());
+        }
         audio.push(item);
     }
 
@@ -100,6 +106,11 @@ pub fn export(context: &ExportContext<'_>) -> Result<String, ExportError> {
             "source_range": Value::Null,
         })
     };
+    let mut tracks = Vec::new();
+    if context.has_video {
+        tracks.push(track("Video", "Video", video));
+    }
+    tracks.push(track("Audio", "Audio", audio));
     let timeline = json!({
         "OTIO_SCHEMA": "Timeline.1",
         "name": name,
@@ -108,10 +119,7 @@ pub fn export(context: &ExportContext<'_>) -> Result<String, ExportError> {
         "tracks": {
             "OTIO_SCHEMA": "Stack.1",
             "name": "Tracks",
-            "children": [
-                track("Video", "Video", video),
-                track("Audio", "Audio", audio),
-            ],
+            "children": tracks,
             "effects": [],
             "markers": [],
             "metadata": {},
