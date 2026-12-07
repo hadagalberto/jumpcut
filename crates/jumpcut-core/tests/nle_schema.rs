@@ -1409,8 +1409,7 @@ fn retimed_nle_exports_keep_whole_frames_and_map_the_original_source() {
     );
 }
 
-#[test]
-fn fcpxml_projects_mixed_source_and_edit_rates_onto_the_declared_grid() {
+fn mixed_rate_analysis() -> Analysis {
     let mut analysis =
         analyze_frames(&[], &AnalysisConfig::default(), Rational::ONE, 16_000).unwrap();
     let boundary = Rational::new(1, 3).unwrap();
@@ -1429,14 +1428,24 @@ fn fcpxml_projects_mixed_source_and_edit_rates_onto_the_declared_grid() {
             speed: 2.0,
         },
     ];
-    let context = context(&analysis, FrameRate::FPS_25, false).with_source_timecode(Some(
+    analysis
+}
+
+fn mixed_rate_context(analysis: &Analysis) -> ExportContext<'_> {
+    context(analysis, FrameRate::FPS_25, false).with_source_timecode(Some(
         jumpcut_core::StartTimecode {
             label: "00:00:01:01".to_owned(),
             frames: 25,
             frame_rate: FrameRate::FPS_24,
             drop_frame: false,
         },
-    ));
+    ))
+}
+
+#[test]
+fn fcpxml_projects_mixed_source_and_edit_rates_onto_the_declared_grid() {
+    let analysis = mixed_rate_analysis();
+    let context = mixed_rate_context(&analysis);
     // FCPXML timing values must be on the format's frame grid.
     // https://developer.apple.com/documentation/professional-video-applications/timing-attributes
     // 25/24 s becomes frame 26 at 25 fps, and 1/3 s becomes frame 8.
@@ -1468,6 +1477,63 @@ fn fcpxml_projects_mixed_source_and_edit_rates_onto_the_declared_grid() {
     assert_eq!(clips[1].attribute("offset"), Some("8/25s"));
     assert_eq!(clips[1].attribute("start"), Some("34/25s"));
     assert_eq!(clips[1].attribute("duration"), Some("9/25s"));
+}
+
+#[test]
+fn timecode_and_retime_use_the_export_grid_in_edl_xmeml_and_otio() {
+    let analysis = mixed_rate_analysis();
+    let context = mixed_rate_context(&analysis);
+    // At 25 fps the 25/24 s source offset rounds to 26 frames. The
+    // 1/3-second boundary rounds to 8 frames, and the physical source ends
+    // at frame 25. Playing the final 2/3 s at double speed makes the exact
+    // record duration 2/3 s, rounding to 17 frames, 9 of them retimed.
+    let edl = export(&context, ExportFormat::Edl).unwrap();
+    let second = edl.lines().find(|line| line.starts_with("002 ")).unwrap();
+    let times = second.split_whitespace().skip(4).collect::<Vec<_>>();
+    assert_eq!(
+        times,
+        ["00:00:01:09", "00:00:02:01", "00:00:00:08", "00:00:00:17"]
+    );
+
+    // Apple's XMEML Topics defines the time-remap keyframes as the mapping
+    // from clip-local when values to underlying media frame values.
+    // https://developer.apple.com/library/archive/documentation/AppleApplications/Reference/FinalCutPro_XML/Topics/Topics.html
+    let xml = export(&context, ExportFormat::Premiere).unwrap();
+    let document = parse_xml(&xml);
+    let timecode = document
+        .descendants()
+        .find(|node| node.has_tag_name("timecode"))
+        .unwrap();
+    assert_eq!(child(timecode, "frame").map(text), Some("26"));
+    let clip = document
+        .descendants()
+        .filter(|node| node.has_tag_name("clipitem"))
+        .nth(1)
+        .unwrap();
+    for (element, value) in [("in", "0"), ("out", "9"), ("start", "8"), ("end", "17")] {
+        assert_eq!(child(clip, element).map(text), Some(value));
+    }
+    let points: Vec<_> = clip
+        .descendants()
+        .filter(|node| node.has_tag_name("keyframe"))
+        .map(|node| {
+            (
+                child(node, "when").map(text),
+                child(node, "value").map(text),
+            )
+        })
+        .collect();
+    assert_eq!(points, [(Some("0"), Some("8")), (Some("9"), Some("25"))]);
+
+    // The OTIO media interval starts at frame 26, so the second clip
+    // starts at frame 34. Its 17 source frames play in 9 record frames.
+    let otio: Value = serde_json::from_str(&export(&context, ExportFormat::Otio).unwrap()).unwrap();
+    let clip = &otio["tracks"]["children"][0]["children"][1];
+    assert_eq!(clip["source_range"]["start_time"]["value"], 34);
+    assert_eq!(clip["source_range"]["start_time"]["rate"], 25.0);
+    assert_eq!(clip["source_range"]["duration"]["value"], 9);
+    let speed = clip["effects"][0]["time_scalar"].as_f64().unwrap();
+    assert!((speed - 17.0 / 9.0).abs() < 1e-12);
 }
 
 #[test]

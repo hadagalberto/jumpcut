@@ -236,3 +236,39 @@ fn single_stream_container_receives_a_mix_of_all_streams() {
     // The guest is audible in the single mixed stream.
     assert!(common::mean_volume(&output, 0, 3.5, 2.5) > -20.0);
 }
+
+#[test]
+fn copy_to_adts_keeps_the_first_compatible_audio_track() {
+    let directory = tempfile::tempdir().unwrap();
+    let input = podcast(directory.path());
+    let output = directory.path().join("host-only.aac");
+    let analysis = analyze_file(
+        &input,
+        StreamSelection::CombineMax,
+        DecodeOptions::default(),
+        AnalysisConfig {
+            // Keep the entire 10 s fixture so volume can be measured at
+            // the source times without depending on keyframe accuracy.
+            min_silence: Rational::from(20_i64),
+            ..AnalysisConfig::default()
+        },
+    )
+    .unwrap();
+    let options = RenderOptions {
+        copy: true,
+        ..RenderOptions::default()
+    };
+    let outcome = render(&input, &output, &analysis, &options).unwrap();
+    assert_eq!(outcome.strategy, RenderStrategy::ConcatDemuxer);
+    assert!(
+        outcome
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("kept only the first of 2"))
+    );
+    assert_eq!(common::stream_types(&output), ["audio"]);
+    // Only the first track has an amplitude-0.5 sine at 1 s (about -9 dBFS).
+    // The second track would be above -20 dBFS at 6 s if it were present.
+    assert!(common::mean_volume(&output, 0, 1.0, 1.0) > -20.0);
+    assert!(common::mean_volume(&output, 0, 6.0, 1.0) < -60.0);
+}

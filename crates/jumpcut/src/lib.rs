@@ -206,7 +206,8 @@ pub fn run(cli: Cli) -> Result<()> {
     let mut out = io::stdout().lock();
     match cli.command {
         Some(Command::Probe { input, json }) => {
-            let info = probe_file(&input)?;
+            let info = probe_file(&input)
+                .with_context(|| format!("failed to probe {}", input.display()))?;
             if json {
                 writeln!(out, "{}", serde_json::to_string_pretty(&info)?)?;
             } else {
@@ -247,7 +248,7 @@ fn settings(options: &AnalyzeOptions) -> Result<(AnalysisConfig, StreamSelection
         hysteresis_db: options.hysteresis,
         min_silence: options.min_silence.0,
         min_clip: options.min_clip.0,
-        margins: parse_margins(&options.margin)?,
+        margins: parse_margins(&options.margin).context("invalid --margin")?,
         merge_gap: options.merge_gap.0,
         silent_speed: options.silent_speed,
         frame_rate: options.fps,
@@ -318,6 +319,8 @@ fn run_analyze(out: &mut impl Write, args: AnalyzeArgs) -> Result<()> {
 }
 
 fn run_render(out: &mut impl Write, args: RenderArgs) -> Result<()> {
+    const OUTPUT_REQUIRED: &str =
+        "output file required (-o OUTPUT) when rendering; use --preview to inspect the edits";
     let RenderArgs {
         input,
         output,
@@ -331,12 +334,16 @@ fn run_render(out: &mut impl Write, args: RenderArgs) -> Result<()> {
         drop_frame,
     } = args;
     let input = input.context("missing input file; usage: jumpcut INPUT -o OUTPUT")?;
+    if !show_preview && !json && format.is_none() {
+        output.as_ref().context(OUTPUT_REQUIRED)?;
+    }
     let (mut config, selection) = settings(&options)?;
 
     // Timelines need frame-aligned cuts. Video inputs snap to their own rate;
     // audio-only inputs have none, so snap to the 30 fps export default.
     let media = if format.is_some() {
-        let media = probe_file(&input)?;
+        let media =
+            probe_file(&input).with_context(|| format!("failed to probe {}", input.display()))?;
         if media.video.is_none() && config.frame_rate.is_none() {
             config.frame_rate = Some(FrameRate::FPS_30);
         }
@@ -378,10 +385,12 @@ fn run_render(out: &mut impl Write, args: RenderArgs) -> Result<()> {
             .with_video(video)
             .with_has_video(has_video)
             .with_source_timecode(media.start_timecode.clone());
-        let text = export(&context, format)?;
+        let text = export(&context, format)
+            .with_context(|| format!("failed to export {} as {format}", input.display()))?;
         match output {
             Some(path) => {
-                write_export(&input, &path, &text)?;
+                write_export(&input, &path, &text)
+                    .with_context(|| format!("failed to write {}", path.display()))?;
                 writeln!(out, "wrote {format} timeline to {}", path.display())?;
             }
             None => write!(out, "{text}")?,
@@ -392,7 +401,7 @@ fn run_render(out: &mut impl Write, args: RenderArgs) -> Result<()> {
     if show_preview && output.is_none() {
         return Ok(());
     }
-    let output = output.context("output file required (-o OUTPUT) when rendering")?;
+    let output = output.context(OUTPUT_REQUIRED)?;
     let render_options = RenderOptions {
         copy,
         encoder: hw_encoder,
@@ -404,7 +413,7 @@ fn run_render(out: &mut impl Write, args: RenderArgs) -> Result<()> {
         io::stderr().is_terminal().then_some(&report);
     let result = render_with_progress(&input, &output, &analysis, &render_options, callback);
     meter.finish();
-    let outcome = result?;
+    let outcome = result.with_context(|| format!("failed to render {}", output.display()))?;
     for warning in outcome.warnings {
         eprintln!("warning: {warning}");
     }
@@ -430,9 +439,7 @@ fn write_export(input: &std::path::Path, path: &std::path::Path, text: &str) -> 
     let parent = destination.parent().context("output must be a file")?;
     let mut staged = tempfile::NamedTempFile::new_in(parent)?;
     staged.write_all(text.as_bytes())?;
-    staged
-        .persist(&destination)
-        .with_context(|| format!("failed to write {}", path.display()))?;
+    staged.persist(&destination)?;
     Ok(())
 }
 

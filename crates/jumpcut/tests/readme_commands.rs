@@ -13,13 +13,17 @@ use std::process::Command;
 #[path = "../../jumpcut-core/tests/common/subprocess.rs"]
 mod subprocess;
 
-const READMES: [&str; 2] = [
-    include_str!("../../../README.md"),
-    include_str!("../../../README.pt-BR.md"),
-];
+const READMES: [&str; 2] = ["README.md", "README.pt-BR.md"];
 
-/// `jumpcut` command lines from the `sh` fences of a Markdown document, with
-/// `\` continuations joined.
+fn readme(name: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(name);
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("could not read {}: {error}", path.display()))
+}
+
+/// All command lines from the `sh` fences, with `\` continuations joined.
 fn commands(markdown: &str) -> Vec<String> {
     let mut commands = Vec::new();
     let mut in_sh = false;
@@ -30,17 +34,13 @@ fn commands(markdown: &str) -> Vec<String> {
             in_sh = !in_sh && fence.trim() == "sh";
             continue;
         }
-        if !in_sh {
+        if !in_sh || trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         if !pending.is_empty() {
             pending.push(' ');
-            pending.push_str(trimmed.trim_end_matches('\\').trim());
-        } else if trimmed.starts_with("jumpcut ") || trimmed.starts_with("ffmpeg ") {
-            pending.push_str(trimmed.trim_end_matches('\\').trim());
-        } else {
-            continue;
         }
+        pending.push_str(trimmed.trim_end_matches('\\').trim());
         if !trimmed.ends_with('\\') {
             commands.push(std::mem::take(&mut pending));
         }
@@ -108,13 +108,15 @@ fn word_splitter_handles_quotes_redirects_and_comments() {
 #[test]
 fn every_readme_command_parses() {
     let mut checked = 0;
-    for markdown in READMES {
-        let found = commands(markdown);
+    for name in READMES {
+        let found = commands(&readme(name));
         assert!(found.len() >= 20, "only {} commands found", found.len());
         for command in found {
             let argv = words(&command);
-            if argv.first().is_some_and(|tool| tool == "ffmpeg") {
-                continue;
+            match argv[0].as_str() {
+                "ffmpeg" | "ffprobe" => continue,
+                "jumpcut" => (),
+                tool => panic!("undocumented test setup for `{tool}` in `{command}`"),
             }
             match Cli::try_parse_from(&argv) {
                 Ok(_) => {}
@@ -201,41 +203,114 @@ fn doc_media(path: &Path) {
     std::fs::copy(path.join("talk.mp4"), path.join("palestra.mp4")).unwrap();
 }
 
-#[test]
-fn both_readmes_run_their_media_recipes() {
-    if !["ffmpeg", "ffprobe"].iter().all(|tool| {
-        subprocess::output(Command::new(tool).arg("-version"))
-            .is_ok_and(|result| result.status.success())
-    }) {
-        eprintln!("skipping README media recipes: ffmpeg/ffprobe unavailable");
+fn check_json(path: &Path, recipe: &str, args: &[String], stdout: &str) {
+    let Some((_, redirected)) = recipe.split_once(" > ") else {
+        return;
+    };
+    let output = path.join(redirected);
+    std::fs::write(&output, stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
+    if args.iter().any(|arg| arg == "--export") {
+        // The fixture is three seconds long at 25 fps.
+        assert_eq!(json["source_duration"], "3/1s", "{recipe}");
+        assert!(json["edits"].is_array(), "{recipe}");
         return;
     }
-    for markdown in READMES {
+    assert_eq!(json["sample_rate"], 16_000, "{recipe}");
+    assert_eq!(
+        json.get("frames").is_none(),
+        args.iter().any(|arg| arg == "--compact")
+    );
+    if args.iter().any(|arg| arg == "--window") {
+        // Three seconds at one measurement per 20 ms yields 150 frames.
+        // The last starts at 149 * 20 ms and measures just 10 ms.
+        let frames = json["frames"].as_array().unwrap();
+        assert_eq!(frames.len(), 150, "{recipe}");
+        assert_eq!(
+            frames[149]["start"],
+            serde_json::json!({"num":149,"den":50})
+        );
+        assert_eq!(
+            frames[149]["duration"],
+            serde_json::json!({"num":1,"den":50})
+        );
+        assert_eq!(
+            frames[149]["window_duration"],
+            serde_json::json!({"num":1,"den":100})
+        );
+    }
+}
+
+#[test]
+fn both_readmes_run_their_media_recipes() {
+    for name in READMES {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path();
-        doc_media(path);
-        for recipe in commands(markdown) {
+        let recipes = commands(&readme(name));
+        let mut fixture_ready = false;
+        for recipe in recipes {
             let args = words(&recipe);
             let (tool, args) = args.split_first().unwrap();
-            if tool == "ffmpeg" {
-                run(path, tool, args);
+            if matches!(tool.as_str(), "ffmpeg" | "ffprobe") && args == ["-version"] {
+                let stdout = run(path, tool, args);
+                assert!(
+                    std::str::from_utf8(&stdout)
+                        .unwrap()
+                        .starts_with(&format!("{tool} version "))
+                );
                 continue;
             }
+            if tool == "jumpcut"
+                && matches!(args, [flag] if flag == "--version" || flag == "--help")
+            {
+                let stdout = run(path, env!("CARGO_BIN_EXE_jumpcut"), args);
+                let stdout = std::str::from_utf8(&stdout).unwrap();
+                if args == ["--version"] {
+                    assert_eq!(
+                        stdout.trim(),
+                        concat!("jumpcut ", env!("CARGO_PKG_VERSION"))
+                    );
+                } else {
+                    assert!(stdout.contains("Usage: jumpcut"), "{stdout}");
+                }
+                continue;
+            }
+            if !fixture_ready {
+                doc_media(path);
+                fixture_ready = true;
+            }
+            if tool == "ffmpeg" {
+                run(path, tool, args);
+                let stdout = run(
+                    path,
+                    "ffprobe",
+                    &["-v", "error", "-show_streams", "-of", "json", "podcast.m4a"],
+                );
+                let json: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+                // The recipe maps one WAV stream per input into the M4A.
+                assert_eq!(json["streams"].as_array().unwrap().len(), 2);
+                continue;
+            }
+            assert_eq!(tool, "jumpcut", "unsupported recipe: {recipe}");
             let stdout = run(path, env!("CARGO_BIN_EXE_jumpcut"), args);
             let stdout = std::str::from_utf8(&stdout).unwrap();
             if args.first().is_some_and(|arg| arg == "timecode") {
                 // SMPTE drop-frame skips labels ;00 and ;01 at minute one.
                 assert_eq!(stdout.trim(), "00:01:00;02");
             }
-            if let Some((_, redirected)) = recipe.split_once(" > ") {
-                std::fs::write(path.join(redirected), stdout).unwrap();
-                let json: serde_json::Value = serde_json::from_str(stdout).unwrap();
-                assert_eq!(json["sample_rate"], 16_000, "{recipe}");
-                assert_eq!(
-                    json.get("frames").is_none(),
-                    args.iter().any(|arg| arg == "--compact")
-                );
+            if args.first().is_some_and(|arg| arg == "probe") {
+                // The generated color source has 75 frames at 25 fps.
+                if args.iter().any(|arg| arg == "--json") {
+                    let json: serde_json::Value = serde_json::from_str(stdout).unwrap();
+                    assert_eq!(json["duration"], serde_json::json!({"num":3,"den":1}));
+                } else {
+                    assert!(stdout.contains("duration: 3.000 s"), "{stdout}");
+                }
             }
+            if args.iter().any(|arg| arg == "--preview") {
+                assert!(stdout.contains("loudness: "), "{recipe}: {stdout}");
+            }
+            check_json(path, &recipe, args, stdout);
             if let Some([_, output]) = args.windows(2).find(|pair| pair[0] == "-o") {
                 assert!(
                     std::fs::metadata(path.join(output)).unwrap().len() > 0,

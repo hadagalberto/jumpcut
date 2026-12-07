@@ -43,7 +43,8 @@ or hand-specified edit plans.
 
 - Import behavior for retimed Premiere XML and CMX motion events can vary by host. Automated tests check emitted schema and coordinates. Native Adobe, Apple and Resolve imports were outside local verification.
 - Variable-frame-rate video and a forced `--fps` different from the source can shift boundaries relative to decoded timestamps. The frame-grid tests cover constant rates.
-- The concat re-encode path has less coverage for streams whose timestamps or durations differ. The unequal-track playback regression exercises the filter strategy.
+- The later correctness pass added a seeked concat regression for delayed and
+  short audio tracks (JC-18).
 
 ## Remaining limitations
 

@@ -471,6 +471,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn falls_back_to_stream_ticks_only_when_container_duration_is_missing_or_rounded() {
+        // FFprobe's stream duration_ts is measured in stream time_base units.
+        // https://ffmpeg.org/doxygen/8.1/structAVStream.html
+        // The video has 60 NTSC frames (2.002 s). The audio is shorter, so
+        // the video defines the stream-based fallback. Prefer a usable
+        // container duration if it differs by more than one microsecond.
+        for (container_duration, expected) in [
+            (None, Rational::new(1001, 500).unwrap()),
+            (Some("N/A"), Rational::new(1001, 500).unwrap()),
+            (Some("-1"), Rational::new(1001, 500).unwrap()),
+            (Some("2.002001"), Rational::new(1001, 500).unwrap()),
+            (Some("2.002002"), Rational::new(1_001_001, 500_000).unwrap()),
+        ] {
+            let raw = serde_json::from_value(serde_json::json!({
+                "format": {"duration": container_duration},
+                "streams": [
+                    {"index": 0, "codec_type": "video", "time_base": "1001/30000",
+                     "duration_ts": 60, "duration": "2.002"},
+                    {"index": 1, "codec_type": "audio", "time_base": "1/48000",
+                     "duration_ts": 96000, "duration": "2"}
+                ]
+            }))
+            .unwrap();
+            let info = convert(raw, Path::new("fixture.mp4"));
+            assert_eq!(info.duration, Some(expected), "{container_duration:?}");
+        }
+    }
+
+    #[test]
     fn duration_ticks_preserve_the_last_ntsc_frame() {
         // AVStream.duration is in units of time_base:
         // https://ffmpeg.org/doxygen/8.1/structAVStream.html

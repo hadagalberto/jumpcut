@@ -6,6 +6,19 @@ semantic versioning.
 
 ## [Unreleased]
 
+### CLI diagnostics and contributor workflow
+
+- Report missing render destinations before reading media. Expected CLI
+  failures retain the underlying reason and exit nonzero without a backtrace.
+  Probe, analysis, render and export errors identify the operation or path.
+- Update both READMEs and exercise their examples on synthetic media. Clarify
+  FFmpeg setup, stream copy, codec defaults and timeline timecodes.
+- Document contributor setup, workspace layout, offline export checks and the
+  opt-in performance check. Run the all-target type check and a benchmark
+  smoke test in CI.
+- Extend regression coverage for invalid CLI inputs, mixed-rate timeline
+  exports, ffprobe duration fallback and stream copy into single-track audio.
+
 ### Correctness and security
 
 - Keep delayed and short audio tracks aligned when rendering seeked
