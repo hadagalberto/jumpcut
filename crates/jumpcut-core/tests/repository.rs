@@ -38,6 +38,7 @@ fn gitattributes_normalises_text_and_leaves_media_binary() {
 #[test]
 fn ci_uses_per_os_ffmpeg_and_the_release_test_gate() {
     let ci = read(".github/workflows/ci.yml");
+    assert!(ci.contains("on:\n  push:\n  pull_request:\n  workflow_dispatch:"));
     assert!(ci.contains("os: [ubuntu-latest, windows-latest, macos-latest]"));
     for os in ["Linux", "macOS", "Windows"] {
         assert!(
@@ -45,9 +46,27 @@ fn ci_uses_per_os_ffmpeg_and_the_release_test_gate() {
             "missing {os} ffmpeg install step"
         );
     }
-    assert!(ci.contains("cargo fmt --all -- --check"));
-    assert!(ci.contains("cargo clippy --workspace --all-targets -- -D warnings"));
-    assert!(ci.contains("cargo test --workspace --release"));
+    let guide = read("CONTRIBUTING.md");
+    for block in guide.split("```sh\n").skip(1) {
+        let (commands, _) = block.split_once("```").expect("closed shell block");
+        for command in commands.lines().filter(|line| !line.is_empty()) {
+            assert!(
+                ci.lines()
+                    .any(|line| line.trim() == format!("run: {command}")),
+                "CONTRIBUTING command is missing from CI: {command}"
+            );
+        }
+    }
+    for command in [
+        "cargo build --workspace --locked",
+        "cargo check --workspace --all-targets --locked",
+        "cargo fmt --all -- --check",
+        "cargo clippy --workspace --all-targets --locked -- -D warnings",
+        "cargo test --workspace --release --locked",
+        "cargo bench --locked -p jumpcut-core --bench analysis -- --test",
+    ] {
+        assert!(guide.lines().any(|line| line == command), "{command}");
+    }
     assert!(!ci.contains("RUSTFLAGS: -Dwarnings"));
 }
 

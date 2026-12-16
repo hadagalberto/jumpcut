@@ -6,7 +6,9 @@
 //! A sped-up span carries a `<timeMap>` that maps output time linearly onto
 //! source time, which is how FCPXML represents a retime.
 
-use crate::export::{ExportContext, ExportError, file_url, rational_seconds, xml_escape};
+use crate::export::{
+    ExportContext, ExportError, file_url, invalid_timeline, rational_seconds, xml_escape,
+};
 use std::fmt::Write;
 
 /// Renders the FCPXML 1.10 document for `context`.
@@ -17,7 +19,7 @@ use std::fmt::Write;
 ///
 /// # Errors
 ///
-/// Currently infallible, but returns [`ExportError`] for a uniform exporter API.
+/// Returns [`ExportError::Timecode`] for an unrepresentable timeline boundary.
 pub fn export(context: &ExportContext<'_>) -> Result<String, ExportError> {
     let format_name = context.video.fcp_format_name(context.frame_rate);
     let color_space = context.video.fcp_color_space_or_default();
@@ -43,16 +45,17 @@ pub fn export(context: &ExportContext<'_>) -> Result<String, ExportError> {
     // none), and asset-clip `start` values are in that same media time. The
     // asset duration is the frame-aligned end of the plan, because FCP
     // requires every time value to fall on an edit-frame boundary.
-    let offset = context.source_offset();
+    let offset = context.nle_source_offset()?;
+    let has_video = u8::from(context.has_video);
     let _ = writeln!(
         out,
-        "    <asset id=\"rAsset1\" name=\"{source_name}\" start=\"{}\" duration=\"{}\" hasVideo=\"1\" hasAudio=\"1\" format=\"rFmt1\">",
+        "    <asset id=\"rAsset1\" name=\"{source_name}\" start=\"{}\" duration=\"{}\" hasVideo=\"{has_video}\" hasAudio=\"1\" format=\"rFmt1\">",
         if offset.is_zero() {
             "0s".to_owned()
         } else {
             rational_seconds(offset)
         },
-        rational_seconds(context.analysis.plan.timeline_end)
+        rational_seconds(context.frame_time(context.nle_end_frames()?)?)
     );
     let _ = writeln!(
         out,
@@ -64,31 +67,49 @@ pub fn export(context: &ExportContext<'_>) -> Result<String, ExportError> {
     out.push_str("  <library>\n");
     out.push_str("    <event name=\"jumpcut\">\n");
     let _ = writeln!(out, "      <project name=\"{source_name} - jumpcut\">");
+    let clips = context.nle_clips()?;
     let _ = writeln!(
         out,
         "        <sequence duration=\"{}\" format=\"rFmt1\">",
-        rational_seconds(context.output_duration())
+        rational_seconds(
+            clips
+                .last()
+                .map_or(crate::Rational::ZERO, |clip| clip.record_end)
+        )
     );
     out.push_str("          <spine>\n");
-    for clip in context.clips() {
+    for clip in clips {
+        let source_start = offset
+            .checked_add(clip.source_start)
+            .ok_or_else(invalid_timeline)?;
         let _ = writeln!(
             out,
             "            <asset-clip ref=\"rAsset1\" offset=\"{}\" start=\"{}\" duration=\"{}\" name=\"{source_name} {}\" tcFormat=\"{tc_format}\">",
             rational_seconds(clip.record_start),
-            rational_seconds(offset + clip.source_start),
+            rational_seconds(source_start),
             rational_seconds(clip.record_duration()),
             clip.index + 1
         );
         if let Some(speed) = clip.speed {
             out.push_str("              <timeMap>\n");
-            out.push_str(
-                "                <timept time=\"0/1s\" value=\"0/1s\" interp=\"linear\"/>\n",
+            let _ = writeln!(
+                out,
+                "                <timept time=\"{0}\" value=\"{0}\" interp=\"linear\"/>",
+                rational_seconds(source_start)
             );
             let _ = writeln!(
                 out,
                 "                <timept time=\"{}\" value=\"{}\" interp=\"linear\"/>",
-                rational_seconds(clip.record_duration()),
-                rational_seconds(clip.source_duration())
+                rational_seconds(
+                    source_start
+                        .checked_add(clip.record_duration())
+                        .ok_or_else(invalid_timeline)?
+                ),
+                rational_seconds(
+                    offset
+                        .checked_add(clip.source_end)
+                        .ok_or_else(invalid_timeline)?
+                )
             );
             out.push_str("              </timeMap>\n");
             let _ = writeln!(out, "              <!-- jumpcut speed: {speed:.6}x -->");

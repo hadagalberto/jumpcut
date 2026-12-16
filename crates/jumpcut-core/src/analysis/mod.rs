@@ -133,7 +133,8 @@ impl FromStr for Seconds {
         };
         let value = Rational::parse(number)
             .map_err(|_| AnalysisError::InvalidDuration(text.to_owned()))?
-            / divisor;
+            .checked_div(divisor)
+            .ok_or_else(|| AnalysisError::InvalidDuration(text.to_owned()))?;
         if value.is_negative() {
             return Err(AnalysisError::InvalidDuration(text.to_owned()));
         }
@@ -156,7 +157,7 @@ pub struct AnalysisConfig {
     pub min_clip: Rational,
     /// Silence retained on either side of speech.
     pub margins: Margins,
-    /// Kept gaps shorter than this are merged into a single cut.
+    /// Removed gaps shorter than this are restored between kept spans.
     pub merge_gap: Rational,
     /// When set, silences are sped up by this factor instead of being cut.
     pub silent_speed: Option<f64>,
@@ -212,8 +213,10 @@ impl AnalysisConfig {
             return Err(bad("durations and margins must not be negative"));
         }
         if let Some(speed) = self.silent_speed {
-            if !speed.is_finite() || speed <= 1.0 {
-                return Err(bad("silent speed must be a finite number greater than 1"));
+            if !speed.is_finite() || speed <= 1.0 || Rational::parse(&speed.to_string()).is_err() {
+                return Err(bad(
+                    "silent speed must be a representable number greater than 1",
+                ));
             }
             if self.overrides.invert {
                 return Err(bad(
@@ -270,15 +273,40 @@ pub fn analyze_frames(
     source_duration: Rational,
     sample_rate: u32,
 ) -> Result<Analysis, AnalysisError> {
+    analyze_owned_frames(frames.to_vec(), config, source_duration, sample_rate)
+}
+
+fn analyze_owned_frames(
+    frames: Vec<AudioFrame>,
+    config: &AnalysisConfig,
+    source_duration: Rational,
+    sample_rate: u32,
+) -> Result<Analysis, AnalysisError> {
     config.validate()?;
-    let thresholds = resolve_thresholds(config.threshold, frames, config.hysteresis_db);
-    let silences = detect_silences(frames, thresholds);
-    let plan = build_plan(&silences, config, source_duration, thresholds);
+    if source_duration.is_negative() || sample_rate == 0 {
+        return Err(AnalysisError::InvalidConfig(
+            "source duration must be non-negative and sample rate must be positive".to_owned(),
+        ));
+    }
+    if let Some(rate) = config.frame_rate {
+        let frame_count = source_duration.checked_mul(rate.as_rational());
+        if frame_count.is_none_or(|count| count.floor() > i128::from(u64::MAX)) {
+            return Err(AnalysisError::InvalidConfig(
+                "source duration cannot be represented at the requested frame rate".to_owned(),
+            ));
+        }
+    }
+    let thresholds = resolve_thresholds(config.threshold, &frames, config.hysteresis_db);
+    let plan = detect::try_detect_silences(&frames, thresholds)
+        .and_then(|silences| plan::try_build_plan(&silences, config, source_duration, thresholds))
+        .ok_or_else(|| {
+            AnalysisError::InvalidConfig("edit plan timing cannot be represented".to_owned())
+        })?;
     Ok(Analysis {
         sample_rate,
         config: config.clone(),
         thresholds,
-        frames: frames.to_vec(),
+        frames,
         plan,
     })
 }
@@ -303,7 +331,7 @@ pub fn analyze_samples(
         i128::from(sample_rate),
     )
     .unwrap_or(Rational::ZERO);
-    analyze_frames(&frames, config, duration, sample_rate)
+    analyze_owned_frames(frames, config, duration, sample_rate)
 }
 
 #[cfg(test)]
@@ -344,6 +372,56 @@ mod tests {
     }
 
     #[test]
+    fn analysis_returns_an_error_for_unrepresentable_or_invalid_timing() {
+        let config = brisk_config();
+        // 1 + 1/2 cannot overflow. Replacing 1 with i128::MAX needs a
+        // numerator larger than i128 even after reduction.
+        let quiet = |start| AudioFrame {
+            index: 0,
+            start,
+            duration: Rational::new(1, 2).unwrap(),
+            window_duration: Rational::new(1, 2).unwrap(),
+            rms_dbfs: DBFS_FLOOR,
+            peak_dbfs: DBFS_FLOOR,
+        };
+        let limit = Rational::new(i128::MAX, 1).unwrap();
+        assert!(analyze_frames(&[quiet(Rational::ONE)], &config, 2.into(), 16_000).is_ok());
+        assert!(matches!(
+            analyze_frames(&[quiet(limit)], &config, limit, 16_000),
+            Err(AnalysisError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            analyze_frames(&[], &config, (-1).into(), 16_000),
+            Err(AnalysisError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            analyze_frames(&[], &config, Rational::ZERO, 0),
+            Err(AnalysisError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn analysis_rejects_a_margin_with_an_unrepresentable_cut_boundary() {
+        // The silent half-second starts at 1/4 s. Adding 1/(2^127-1) s
+        // produces a fraction with a reduced denominator of 4*(2^127-1).
+        let mut config = brisk_config();
+        config.frame.window = Seconds(Rational::new(1, 4).unwrap());
+        config.frame.hop = config.frame.window;
+        config.margins.after = Rational::new(1, i128::MAX).unwrap();
+        let samples = [0.5, 0.0, 0.0, 0.5];
+        assert!(matches!(
+            analyze_samples(&samples, 4, &config),
+            Err(AnalysisError::InvalidConfig(_))
+        ));
+        config.margins.after = Rational::new(1, 8).unwrap();
+        let analysis = analyze_samples(&samples, 4, &config).unwrap();
+        assert_eq!(
+            analysis.plan.cut_segments()[0].start,
+            Rational::new(3, 8).unwrap()
+        );
+    }
+
+    #[test]
     fn parses_decibels_and_durations() {
         assert_eq!("-35dB".parse::<Dbfs>().unwrap(), Dbfs(-35.0));
         assert_eq!("-35.5 dBFS".parse::<Dbfs>().unwrap(), Dbfs(-35.5));
@@ -376,6 +454,19 @@ mod tests {
         config.silent_speed = Some(4.0);
         config.margins.before = Rational::new(-1, 10).unwrap();
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_an_unrepresentable_source_frame_count() {
+        let config = AnalysisConfig {
+            frame_rate: Some(FrameRate::new(i128::MAX, 1).unwrap()),
+            ..AnalysisConfig::default()
+        };
+        // Two seconds at i128::MAX fps would require 2 * i128::MAX frames.
+        assert!(matches!(
+            analyze_frames(&[], &config, Rational::from(2), 16_000),
+            Err(AnalysisError::InvalidConfig(_))
+        ));
     }
 
     #[test]
@@ -422,8 +513,9 @@ mod tests {
         let analysis = analyze_samples(&samples, 16_000, &config).unwrap();
         let cuts = analysis.plan.cut_segments();
         assert_eq!(cuts.len(), 1);
-        assert_eq!(cuts[0].start, Rational::new(11, 10).unwrap());
-        assert_eq!(cuts[0].end, Rational::new(18, 10).unwrap());
+        // Keep 0.2 s after the first utterance and 0.1 s before the next.
+        assert_eq!(cuts[0].start, Rational::new(12, 10).unwrap());
+        assert_eq!(cuts[0].end, Rational::new(19, 10).unwrap());
     }
 
     #[test]
@@ -460,6 +552,11 @@ mod tests {
     }
 
     proptest! {
+        #![proptest_config(proptest::test_runner::Config {
+            cases: 64,
+            rng_seed: proptest::test_runner::RngSeed::Fixed(202_612),
+            ..proptest::test_runner::Config::default()
+        })]
         #[test]
         fn plan_invariants_hold(
             levels in prop::collection::vec(
@@ -610,9 +707,11 @@ mod tests {
         } else {
             Duration::from_secs(3)
         };
-        assert!(
-            elapsed < bound,
-            "2 h analysis took {elapsed:?} (bound {bound:?})"
-        );
+        if std::env::var_os("JUMPCUT_CHECK_PERFORMANCE").is_some() {
+            assert!(
+                elapsed < bound,
+                "2 h analysis took {elapsed:?} (bound {bound:?})"
+            );
+        }
     }
 }

@@ -1,49 +1,72 @@
 # Contributing
 
+## Setup
+
+Clone the repository and run Cargo commands from the workspace root. Use
+current stable Rust for development, with the `rustfmt` and `clippy`
+components. On Windows, use the MSVC toolchain and C++ build tools. The
+minimum supported compiler for the library and CLI is Rust 1.85. CI checks
+that toolchain separately because some test dependencies require newer Rust.
+
+Install FFmpeg and ffprobe as described in the [README](README.md#ffmpeg--ffprobe).
+Use a build with `libx264`, `libvpx-vp9`, `libopus` and AAC support for the
+media tests. On Linux, the terminal progress test also uses `script` from
+util-linux.
+
+## Project layout
+
+| Path | Contents |
+| --- | --- |
+| `crates/jumpcut/src` | CLI arguments, dispatch and terminal output |
+| `crates/jumpcut/tests` | CLI behaviour and executable README examples |
+| `crates/jumpcut-core/src` | Media probing and decode, analysis, render and export |
+| `crates/jumpcut-core/tests` | Synthetic media, timeline schema and repository checks |
+| `crates/jumpcut-core/benches` | Criterion benchmarks |
+| `ci/` and `.github/workflows/ci.yml` | Independent export checks and the CI matrix |
+
 ## Ground rules
 
 - No stubs, `todo!()`, `unimplemented!()`, placeholder or ignored tests.
 - Tests must assert real behaviour with known-valid and known-invalid vectors.
 - Never weaken or delete a failing test to make a build pass: fix the root
   cause.
-- Never push, publish, run `cargo publish`, `gh` or create releases from local
-  work. Commit locally only.
+- Keep fixtures synthetic and use installed, local tools. Run tests without
+  opening a GUI or making network requests.
 
 ## Development loop
 
 ```sh
+cargo build --workspace --locked
+cargo check --workspace --all-targets --locked
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-RUSTFLAGS=-Dwarnings cargo build --workspace --all-targets
-cargo test --workspace --release
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --release --locked
 ```
 
-All four must pass before committing. The CI matrix repeats them on Ubuntu,
-Windows and macOS with ffmpeg installed.
+The CI matrix runs these on Ubuntu, Windows and macOS with FFmpeg installed.
+`clippy::pedantic` is enabled for all workspace targets. Use `cargo test
+--workspace --locked` to run the same tests in the debug profile.
 
-Benchmarks live in `crates/jumpcut-core/benches/analysis.rs` and use criterion.
-Run them locally to check performance-sensitive changes:
+Criterion covers short and two-hour frame measurement, the analysis pipeline,
+NTSC frame snapping and drop-frame timecode. Run the benchmarks locally with
+`cargo bench --locked -p jumpcut-core --bench analysis`. The Ubuntu CI smoke
+test runs each case once:
 
 ```sh
-cargo bench -p jumpcut-core --bench analysis
+cargo bench --locked -p jumpcut-core --bench analysis -- --test
 ```
 
-New analysis logic should keep the two-hour streaming benchmark and the
-release-mode performance bound test representative; do not delete or weaken
-either to make a build pass.
-
-The minimum supported Rust is 1.85 (`rust-version` in `Cargo.toml`). CI
-checks the library and binary with `cargo +1.85 check --workspace`; the test
-dependencies need a newer toolchain. `clippy::pedantic` is enabled for every
-target through `[workspace.lints]`.
+The two-hour PCM test always checks correctness. Set
+`JUMPCUT_CHECK_PERFORMANCE=1` in your shell before the release test run to also
+check its wall-clock bound.
 
 ### Render performance
 
 Concat renders encode each kept span with an input-side seek
-(`-ss START -i INPUT -t DURATION`), up to four spans at a time, so the cost
-grows with the output length, not with the square of the span count.
-`tests/render_accuracy.rs` checks that a 60 s 29.97 fps clip with B-frames
-and 30 spans keeps exactly the planned frame count and uniform timestamps.
+(`-ss START -i INPUT -t DURATION`), up to four spans at a time. The cost
+grows with the output length. `crates/jumpcut-core/tests/render_accuracy.rs`
+checks that a 60 s 29.97 fps clip with B-frames and 30 spans keeps the
+planned frame count and uniform timestamps.
 
 Measured on the maintainer's Windows machine (ffmpeg 9.0.2), with a 10-minute
 1280x720 30 fps clip that yields 300 kept spans (generated as in the review:
@@ -67,23 +90,29 @@ run from a branch is a dry run that uploads workflow artifacts only.
 
 ## NLE oracle
 
-The `nle-oracle` CI job (`ci/nle_oracle.sh`) exports a 29.97 drop-frame clip
-and a 25 fps clip with start timecodes, then `ci/oracle_nle.py` reads the
-OTIO, xmeml and FCPXML files with the OpenTimelineIO adapters and compares
-every clip with the JSON export. `ci/check_dtd.sh` compares the vendored
-FCPXML 1.10 DTD with upstream. To run it locally (Python 3.12):
+The `nle-oracle` job generates 29.97 drop-frame and 25 fps fixtures with source
+timecodes. The OpenTimelineIO adapters read OTIO, xmeml and FCPXML, and the
+oracle compares these exports and JSON, EDL and FFconcat with independently
+calculated frame ranges. The DTD check verifies the vendored FCPXML 1.10
+fixture against a pinned SHA-256 offline.
+
+To repeat the job on Linux, use Bash, GNU `timeout` and `sha256sum`, and
+Python 3.12. Install `opentimelineio==0.18.1`, `otio-fcp-adapter==1.0.0` and
+`otio-fcpx-xml-adapter==1.0.0` into a Python virtual environment first. Once
+the tools and adapters are installed, both checks run offline.
 
 ```sh
-python -m pip install opentimelineio==0.18.1 otio-fcp-adapter==1.0.0 otio-fcpx-xml-adapter==1.0.0
-cargo build --release -p jumpcut
+bash ci/check_dtd.sh
+cargo build --release --locked -p jumpcut
 bash ci/nle_oracle.sh target/release/jumpcut
 ```
 
 ## Tests that need ffmpeg
 
-Tests which generate audio with ffmpeg skip themselves with a printed reason
-when ffmpeg/ffprobe are unavailable. CI always has them, so regressions cannot
-hide behind a skip there. Core timing tests are pure Rust and always run.
+The README tests run both languages' commands against generated media. Have
+both tools on `PATH` before running the full suite. Some standalone media
+tests report unavailable tools and return early. Core timing, planning and
+schema tests run without FFmpeg.
 
 ## Commits
 

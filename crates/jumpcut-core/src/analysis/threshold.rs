@@ -99,7 +99,13 @@ pub fn auto_threshold(frames: &[AudioFrame]) -> f64 {
     }
     let mut values: Vec<f64> = frames
         .iter()
-        .map(|frame| frame.rms_dbfs.clamp(DBFS_FLOOR, 0.0))
+        .map(|frame| {
+            if frame.rms_dbfs.is_nan() {
+                DBFS_FLOOR
+            } else {
+                frame.rms_dbfs.clamp(DBFS_FLOOR, 0.0)
+            }
+        })
         .collect();
     values.sort_by(f64::total_cmp);
     let noise = percentile(&values, 0.10);
@@ -176,6 +182,16 @@ mod tests {
             auto_threshold(&[frame(DBFS_FLOOR); 10]),
             DEFAULT_THRESHOLD_DBFS
         );
+    }
+
+    #[test]
+    fn adaptive_percentiles_stay_finite_for_nonfinite_pcm_measurements() {
+        // Direct library callers can submit NaN AudioFrame levels. Like the
+        // PCM measurement of nonfinite samples, these contribute silence.
+        let mut frames = vec![frame(f64::NAN); 20];
+        frames.resize(100, frame(-10.0));
+        // P10 = -140 dBFS and P90 = -10 dBFS, yielding -75 dBFS.
+        assert!((auto_threshold(&frames) + 75.0).abs() < 1e-9);
     }
 
     #[test]

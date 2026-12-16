@@ -7,20 +7,20 @@ expression: export(&context).unwrap()
 <fcpxml version="1.10">
   <resources>
     <format id="rFmt1" name="FFVideoFormatRateUndefined" frameDuration="1001/30000s" width="320" height="240" colorSpace="1-1-1 (Rec. 709)"/>
-    <asset id="rAsset1" name="input.mp4" start="0s" duration="7/1s" hasVideo="1" hasAudio="1" format="rFmt1">
+    <asset id="rAsset1" name="input.mp4" start="0s" duration="209209/30000s" hasVideo="1" hasAudio="1" format="rFmt1">
       <media-rep kind="original-media" src="file:///media/input.mp4"/>
     </asset>
   </resources>
   <library>
     <event name="jumpcut">
       <project name="input.mp4 - jumpcut">
-        <sequence duration="5/1s" format="rFmt1">
+        <sequence duration="149149/30000s" format="rFmt1">
           <spine>
-            <asset-clip ref="rAsset1" offset="0/1s" start="0/1s" duration="2/1s" name="input.mp4 1" tcFormat="DF">
+            <asset-clip ref="rAsset1" offset="0/1s" start="0/1s" duration="1001/500s" name="input.mp4 1" tcFormat="DF">
             </asset-clip>
-            <asset-clip ref="rAsset1" offset="2/1s" start="3/1s" duration="2/1s" name="input.mp4 2" tcFormat="DF">
+            <asset-clip ref="rAsset1" offset="1001/500s" start="3003/1000s" duration="1001/500s" name="input.mp4 2" tcFormat="DF">
             </asset-clip>
-            <asset-clip ref="rAsset1" offset="4/1s" start="6/1s" duration="1/1s" name="input.mp4 3" tcFormat="DF">
+            <asset-clip ref="rAsset1" offset="1001/250s" start="3003/500s" duration="29029/30000s" name="input.mp4 3" tcFormat="DF">
             </asset-clip>
           </spine>
         </sequence>

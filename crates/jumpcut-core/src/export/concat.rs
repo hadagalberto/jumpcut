@@ -5,17 +5,22 @@
 //! `ffmpeg -f concat -safe 0 -i list.txt`. Speeds cannot be expressed by the
 //! concat demuxer, so sped-up spans carry an explanatory comment.
 
-use crate::export::{ExportContext, ExportError, concat_path, concat_seconds};
+use crate::export::{ExportContext, ExportError, checked_concat_path, concat_seconds};
 use std::fmt::Write;
 
 /// Renders an ffmpeg concat-demuxer script for `context`.
 ///
 /// # Errors
 ///
-/// Currently infallible, but returns [`ExportError`] for a uniform exporter API.
+/// Returns an error when the source path cannot fit on one UTF-8 directive line.
 pub fn export(context: &ExportContext<'_>) -> Result<String, ExportError> {
     let mut out = String::from("ffconcat version 1.0\n");
-    let file = concat_path(context.source);
+    let file = checked_concat_path(context.source).ok_or_else(|| {
+        serde_json::Error::io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "source path cannot be represented in an ffconcat file directive",
+        ))
+    })?;
     for clip in context.clips() {
         let _ = writeln!(out, "file '{file}'");
         let _ = writeln!(out, "inpoint {}", concat_seconds(clip.source_start));
@@ -33,6 +38,22 @@ mod tests {
     use crate::rational::{FrameRate, Rational};
     use crate::timecode::Timecode;
     use std::path::Path;
+
+    #[test]
+    fn concat_requires_a_single_line_and_quotes_utf8_paths() {
+        // FFmpeg's concat format has one directive per line, with quoted
+        // paths and backslash escapes: https://ffmpeg.org/ffmpeg-formats.html#concat-1
+        let analysis = crate::export::tests::fixture();
+        let path = Path::new("/media/été's clip.mov");
+        let list = export(&ExportContext::new(path, &analysis)).unwrap();
+        assert_eq!(
+            list.lines().nth(1),
+            Some("file '/media/été'\\''s clip.mov'")
+        );
+        for path in ["/media/line\nbreak.mov", "/media/line\rbreak.mov"] {
+            assert!(export(&ExportContext::new(Path::new(path), &analysis)).is_err());
+        }
+    }
 
     #[test]
     fn lists_one_entry_per_kept_segment() {
@@ -58,6 +79,12 @@ mod tests {
             "0.033367"
         );
         assert_eq!(concat_seconds(Rational::ZERO), "0.000000");
+        // Time components in FFmpeg's duration syntax can have fractional
+        // seconds. 2^53+1 microseconds is a valid signed 64-bit duration, but
+        // converting it through a double loses the last microsecond.
+        // https://ffmpeg.org/ffmpeg-utils.html#Time-duration
+        let precise = Rational::new(9_007_199_254_740_993, 1_000_000).unwrap();
+        assert_eq!(concat_seconds(precise), "9007199254.740993");
         // Guard the exact timecode math the exporter relies on.
         let tc = Timecode::new(1_800, FrameRate::NTSC_2997, true).unwrap();
         assert_eq!(tc.format(), "00:01:00;02");

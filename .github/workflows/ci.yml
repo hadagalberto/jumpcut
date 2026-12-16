@@ -2,7 +2,6 @@ name: CI
 
 on:
   push:
-    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -21,7 +20,7 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -38,7 +37,7 @@ jobs:
       - name: Cache static ffmpeg (Linux)
         if: runner.os == 'Linux'
         id: ffmpeg-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/ffmpeg-static
           key: ffmpeg-static-${{ env.FFMPEG_LINUX_SHA256 }}
@@ -74,8 +73,12 @@ jobs:
         shell: pwsh
         run: |
           choco install ffmpeg -y --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # choco adds shims after the runner captured PATH; refresh it now.
           $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+          Get-Command ffmpeg.exe, ffprobe.exe -CommandType Application |
+            ForEach-Object { Split-Path -Parent $_.Source } |
+            Select-Object -Unique | Add-Content -Path $env:GITHUB_PATH
           ffmpeg -version | Select-Object -First 1
           ffprobe -version | Select-Object -First 1
 
@@ -85,20 +88,30 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy (warnings as errors)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Build
+        run: cargo build --workspace --locked
+
+      - name: Check all targets
+        run: cargo check --workspace --all-targets --locked
 
       - name: Test (release)
-        run: cargo test --workspace --release
+        run: cargo test --workspace --release --locked
+
+      - name: Benchmark smoke test
+        if: runner.os == 'Linux'
+        run: cargo bench --locked -p jumpcut-core --bench analysis -- --test
 
   # Independent oracle: the official OpenTimelineIO adapters read the OTIO,
-  # xmeml and FCPXML exports, and ci/oracle_nle.py compares every clip with
-  # the JSON export. ci/check_dtd.sh verifies the vendored FCPXML DTD.
+  # xmeml and FCPXML exports. ci/oracle_nle.py checks independent fixture
+  # coordinates and ci/check_dtd.sh verifies the vendored FCPXML DTD.
   nle-oracle:
     name: nle-oracle
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -108,7 +121,7 @@ jobs:
 
       - name: Cache static ffmpeg (Linux)
         id: ffmpeg-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/ffmpeg-static
           key: ffmpeg-static-${{ env.FFMPEG_LINUX_SHA256 }}
@@ -128,18 +141,20 @@ jobs:
         run: echo "$HOME/ffmpeg-static" >> "$GITHUB_PATH"
 
       - name: Install Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: .github/workflows/ci.yml
 
       - name: Install OpenTimelineIO and adapters
         run: python -m pip install opentimelineio==0.18.1 otio-fcp-adapter==1.0.0 otio-fcpx-xml-adapter==1.0.0
 
-      - name: Check the FCPXML DTD fixture against upstream
+      - name: Check the pinned FCPXML DTD fixture
         run: bash ci/check_dtd.sh
 
       - name: Build jumpcut
-        run: cargo build --release -p jumpcut
+        run: cargo build --release --locked -p jumpcut
 
       - name: Read every export with the OTIO adapters
         run: bash ci/nle_oracle.sh target/release/jumpcut
@@ -151,7 +166,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust 1.85
         uses: dtolnay/rust-toolchain@1.85

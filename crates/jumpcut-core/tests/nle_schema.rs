@@ -683,7 +683,7 @@ fn text<'a>(node: Node<'a, 'a>) -> &'a str {
     clippy::too_many_lines,
     reason = "one linear list of xmeml checks reads better than fragments"
 )]
-fn check_premiere(xml: &str) -> Vec<String> {
+fn check_premiere(xml: &str, expected_duration: &str) -> Vec<String> {
     let document = parse_xml(xml);
     let root = document.root_element();
     let mut errors = Vec::new();
@@ -709,12 +709,12 @@ fn check_premiere(xml: &str) -> Vec<String> {
     if child(sequence, "track").is_some() {
         errors.push("<track> may not be a direct child of <sequence> (it belongs under <media><video> or <media><audio>)".to_owned());
     }
-    // The fixture keeps 0..2, 3..5 and 6..7 s -> 5 s of output = 150 frames;
-    // the source media itself is 7 s = 210 frames (checked on <file> below).
+    // The fixture keeps 0..2, 3..5 and 6..7 s. Each caller calculates
+    // the exact editable frame count for its rate independently.
     let duration = child(sequence, "duration").map_or("", text);
-    if duration != "150" {
+    if duration != expected_duration {
         errors.push(format!(
-            "sequence duration must be 150 frames (5 s x 30 fps), found {duration}"
+            "sequence duration must be {expected_duration} frames, found {duration}"
         ));
     }
     let sequence_rate = child(sequence, "rate").unwrap();
@@ -1260,7 +1260,7 @@ fn premiere_xmeml_v4_follows_apples_documented_hierarchy() {
     let analysis = fixture();
     let context = context(&analysis, FrameRate::FPS_30, false);
     let xml = export(&context, ExportFormat::Premiere).unwrap();
-    let errors = check_premiere(&xml);
+    let errors = check_premiere(&xml, "150");
     assert!(errors.is_empty(), "{}", errors.join("\n"));
 }
 
@@ -1269,7 +1269,9 @@ fn premiere_uses_ntsc_rate_structure_and_one_media_file() {
     let analysis = fixture();
     let context = context(&analysis, FrameRate::NTSC_2997, true);
     let xml = export(&context, ExportFormat::Premiere).unwrap();
-    let errors = check_premiere(&xml);
+    // Nearest NTSC boundaries are [0,60), [90,150), [180,210).
+    // The last whole source boundary is floor(7 * 30000/1001) = 209.
+    let errors = check_premiere(&xml, "149");
     assert!(errors.is_empty(), "{}", errors.join("\n"));
     let document = parse_xml(&xml);
     let ntsc: Vec<&str> = document
@@ -1312,6 +1314,249 @@ fn fcpxml_time(text: &str) -> (i128, i128) {
         Some((num, den)) => (num.parse().unwrap(), den.parse().unwrap()),
         None => (body.parse().unwrap(), 1),
     }
+}
+
+#[test]
+fn retimed_nle_exports_keep_whole_frames_and_map_the_original_source() {
+    let frame = |count| Rational::new(count, 30).unwrap();
+    let span = |first, last| jumpcut_core::TimeSpan {
+        start: frame(first),
+        end: frame(last),
+    };
+    let cfg = AnalysisConfig {
+        frame_rate: Some(FrameRate::FPS_30),
+        ..AnalysisConfig::default()
+    };
+    let mut analysis = jumpcut_core::analyze_frames(&[], &cfg, frame(60), 16_000).unwrap();
+    analysis.plan.edits = vec![
+        jumpcut_core::Edit::Keep { span: span(0, 30) },
+        jumpcut_core::Edit::SpeedUp {
+            span: span(30, 37),
+            speed: 3.0,
+        },
+        jumpcut_core::Edit::Keep { span: span(37, 60) },
+    ];
+    let context = ExportContext::new(std::path::Path::new("/media/fixture.wav"), &analysis)
+        .with_has_video(false);
+    // Apple's timing attributes require whole frames, and timept maps
+    // adjusted local clip time (time) to original media time (value).
+    // https://developer.apple.com/documentation/professional-video-applications/timing-attributes
+    // https://developer.apple.com/documentation/professional-video-applications/timemap
+    // Seven source frames at 3x round to two record frames. The endpoint
+    // is thus (32/30 s -> 37/30 s), and the sequence is 30 + 2 + 23 frames.
+    let xml = export(&context, ExportFormat::Fcpxml).unwrap();
+    assert_eq!(validate_fcpxml(&xml), Vec::<String>::new());
+    let xml = parse_xml(&xml);
+    let node = |tag: &str| {
+        xml.descendants()
+            .find(|node| node.has_tag_name(tag))
+            .unwrap()
+    };
+    assert_eq!(node("asset").attribute("hasVideo"), Some("0"));
+    assert_eq!(node("sequence").attribute("duration"), Some("11/6s"));
+    let points: Vec<_> = xml
+        .descendants()
+        .filter(|node| node.has_tag_name("timept"))
+        .map(|node| {
+            (
+                node.attribute("time").unwrap(),
+                node.attribute("value").unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(points, [("1/1s", "1/1s"), ("16/15s", "37/30s")]);
+
+    // Apple xmeml defines graphdict positions in clip-local frames and values
+    // in source-media frames.
+    // https://developer.apple.com/library/archive/documentation/AppleApplications/Reference/FinalCutPro_XML/Topics/Topics.html
+    let xml = export(&context, ExportFormat::Premiere).unwrap();
+    let xml = parse_xml(&xml);
+    assert!(!xml.descendants().any(|node| node.has_tag_name("video")));
+    let keyframes = xml
+        .descendants()
+        .filter(|node| node.has_tag_name("keyframe"));
+    let points: Vec<_> = keyframes
+        .map(|node| {
+            (
+                text(child(node, "when").unwrap()),
+                text(child(node, "value").unwrap()),
+            )
+        })
+        .collect();
+    assert_eq!(points, [("0", "30"), ("2", "37")]);
+
+    let otio = export(&context, ExportFormat::Otio).unwrap();
+    let json: Value = serde_json::from_str(&otio).unwrap();
+    let tracks = json["tracks"]["children"].as_array().unwrap();
+    assert_eq!(tracks.len(), 1);
+    assert_eq!(tracks[0]["kind"], "Audio");
+    // OTIO's LinearTimeWarp affects playback without changing the item's
+    // duration. The two-frame item therefore plays seven frames at 3.5x.
+    // https://github.com/AcademySoftwareFoundation/OpenTimelineIO/blob/main/docs/tutorials/otio-serialized-schema.md
+    assert_eq!(
+        tracks[0]["children"][1]["source_range"]["duration"]["value"],
+        2
+    );
+    assert_eq!(tracks[0]["children"][1]["effects"][0]["time_scalar"], 3.5);
+
+    // CMX 3600 M2 speed is specified in frames per second.
+    // https://github.com/AcademySoftwareFoundation/OpenTimelineIO/issues/39
+    let edl = export(&context, ExportFormat::Edl).unwrap();
+    let motion = edl.lines().find(|line| line.starts_with("M2 ")).unwrap();
+    assert_eq!(
+        motion.split_whitespace().collect::<Vec<_>>(),
+        ["M2", "AX", "105.0", "00:00:01:00"]
+    );
+}
+
+fn mixed_rate_analysis() -> Analysis {
+    let mut analysis =
+        analyze_frames(&[], &AnalysisConfig::default(), Rational::ONE, 16_000).unwrap();
+    let boundary = Rational::new(1, 3).unwrap();
+    analysis.plan.edits = vec![
+        jumpcut_core::Edit::Keep {
+            span: jumpcut_core::TimeSpan {
+                start: Rational::ZERO,
+                end: boundary,
+            },
+        },
+        jumpcut_core::Edit::SpeedUp {
+            span: jumpcut_core::TimeSpan {
+                start: boundary,
+                end: Rational::ONE,
+            },
+            speed: 2.0,
+        },
+    ];
+    analysis
+}
+
+fn mixed_rate_context(analysis: &Analysis) -> ExportContext<'_> {
+    context(analysis, FrameRate::FPS_25, false).with_source_timecode(Some(
+        jumpcut_core::StartTimecode {
+            label: "00:00:01:01".to_owned(),
+            frames: 25,
+            frame_rate: FrameRate::FPS_24,
+            drop_frame: false,
+        },
+    ))
+}
+
+#[test]
+fn fcpxml_projects_mixed_source_and_edit_rates_onto_the_declared_grid() {
+    let analysis = mixed_rate_analysis();
+    let context = mixed_rate_context(&analysis);
+    // FCPXML timing values must be on the format's frame grid.
+    // https://developer.apple.com/documentation/professional-video-applications/timing-attributes
+    // 25/24 s becomes frame 26 at 25 fps, and 1/3 s becomes frame 8.
+    // The exact rendered total (1/3 + (2/3)/2) rounds to frame 17.
+    let xml = export(&context, ExportFormat::Fcpxml).unwrap();
+    let document = parse_xml(&xml);
+    for (name, value) in attribute_times(&document, &["asset", "asset-clip", "sequence", "timept"])
+    {
+        assert!(
+            is_whole_frames(fcpxml_time(&value), (25, 1)),
+            "{name} = {value}"
+        );
+    }
+    let asset = document
+        .descendants()
+        .find(|node| node.has_tag_name("asset"))
+        .unwrap();
+    let sequence = document
+        .descendants()
+        .find(|node| node.has_tag_name("sequence"))
+        .unwrap();
+    let clips: Vec<_> = document
+        .descendants()
+        .filter(|node| node.has_tag_name("asset-clip"))
+        .collect();
+    assert_eq!(asset.attribute("start"), Some("26/25s"));
+    assert_eq!(sequence.attribute("duration"), Some("17/25s"));
+    assert_eq!(clips[0].attribute("duration"), Some("8/25s"));
+    assert_eq!(clips[1].attribute("offset"), Some("8/25s"));
+    assert_eq!(clips[1].attribute("start"), Some("34/25s"));
+    assert_eq!(clips[1].attribute("duration"), Some("9/25s"));
+}
+
+#[test]
+fn timecode_and_retime_use_the_export_grid_in_edl_xmeml_and_otio() {
+    let analysis = mixed_rate_analysis();
+    let context = mixed_rate_context(&analysis);
+    // At 25 fps the 25/24 s source offset rounds to 26 frames. The
+    // 1/3-second boundary rounds to 8 frames, and the physical source ends
+    // at frame 25. Playing the final 2/3 s at double speed makes the exact
+    // record duration 2/3 s, rounding to 17 frames, 9 of them retimed.
+    let edl = export(&context, ExportFormat::Edl).unwrap();
+    let second = edl.lines().find(|line| line.starts_with("002 ")).unwrap();
+    let times = second.split_whitespace().skip(4).collect::<Vec<_>>();
+    assert_eq!(
+        times,
+        ["00:00:01:09", "00:00:02:01", "00:00:00:08", "00:00:00:17"]
+    );
+
+    // Apple's XMEML Topics defines the time-remap keyframes as the mapping
+    // from clip-local when values to underlying media frame values.
+    // https://developer.apple.com/library/archive/documentation/AppleApplications/Reference/FinalCutPro_XML/Topics/Topics.html
+    let xml = export(&context, ExportFormat::Premiere).unwrap();
+    let document = parse_xml(&xml);
+    let timecode = document
+        .descendants()
+        .find(|node| node.has_tag_name("timecode"))
+        .unwrap();
+    assert_eq!(child(timecode, "frame").map(text), Some("26"));
+    let clip = document
+        .descendants()
+        .filter(|node| node.has_tag_name("clipitem"))
+        .nth(1)
+        .unwrap();
+    for (element, value) in [("in", "0"), ("out", "9"), ("start", "8"), ("end", "17")] {
+        assert_eq!(child(clip, element).map(text), Some(value));
+    }
+    let points: Vec<_> = clip
+        .descendants()
+        .filter(|node| node.has_tag_name("keyframe"))
+        .map(|node| {
+            (
+                child(node, "when").map(text),
+                child(node, "value").map(text),
+            )
+        })
+        .collect();
+    assert_eq!(points, [(Some("0"), Some("8")), (Some("9"), Some("25"))]);
+
+    // The OTIO media interval starts at frame 26, so the second clip
+    // starts at frame 34. Its 17 source frames play in 9 record frames.
+    let otio: Value = serde_json::from_str(&export(&context, ExportFormat::Otio).unwrap()).unwrap();
+    let clip = &otio["tracks"]["children"][0]["children"][1];
+    assert_eq!(clip["source_range"]["start_time"]["value"], 34);
+    assert_eq!(clip["source_range"]["start_time"]["rate"], 25.0);
+    assert_eq!(clip["source_range"]["duration"]["value"], 9);
+    let speed = clip["effects"][0]["time_scalar"].as_f64().unwrap();
+    assert!((speed - 17.0 / 9.0).abs() < 1e-12);
+}
+
+#[test]
+fn nle_exports_return_errors_for_unrepresentable_frame_counts() {
+    // i128::MAX whole seconds at 30 fps exceeds any u64 frame counter.
+    let duration = Rational::new(i128::MAX, 1).unwrap();
+    let analysis = analyze_frames(&[], &AnalysisConfig::default(), duration, 16_000).unwrap();
+    let context = context(&analysis, FrameRate::FPS_30, false);
+    for format in [
+        ExportFormat::Fcpxml,
+        ExportFormat::Premiere,
+        ExportFormat::Edl,
+        ExportFormat::Otio,
+    ] {
+        assert!(matches!(
+            export(&context, format),
+            Err(jumpcut_core::ExportError::Timecode(_))
+        ));
+    }
+    // Timeline JSON is exact rational seconds and does not need frame
+    // counters. It can still express this otherwise valid plan.
+    let json: Value = serde_json::from_str(&export(&context, ExportFormat::Json).unwrap()).unwrap();
+    assert_eq!(json["source_duration"], format!("{}/1s", i128::MAX));
 }
 
 /// Whether `num/den` seconds is a whole number of frames at `rate_num/rate_den`.
@@ -1414,7 +1659,9 @@ fn source_timecode_offsets_every_exporter() {
         .unwrap();
     assert_eq!(child(timecode, "string").map(text), Some("01:00:00;00"));
     assert_eq!(child(timecode, "frame").map(text), Some("107892"));
-    assert_eq!(check_premiere(&premiere), Vec::<String>::new());
+    // The source timecode shifts the source labels but leaves all 149
+    // editable frames in record order.
+    assert_eq!(check_premiere(&premiere, "149"), Vec::<String>::new());
 
     // OTIO: media time (available range and source ranges) starts there too.
     let otio: Value = serde_json::from_str(&export(&context, ExportFormat::Otio).unwrap()).unwrap();
@@ -1437,7 +1684,11 @@ const RATES: [(i128, i128); 5] = [
 ];
 
 proptest::proptest! {
-    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+    #![proptest_config(proptest::test_runner::Config {
+        cases: 64,
+        rng_seed: proptest::test_runner::RngSeed::Fixed(202_612),
+        ..proptest::test_runner::Config::default()
+    })]
 
     #[test]
     fn every_fcpxml_time_is_a_whole_frame(

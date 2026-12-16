@@ -3,10 +3,14 @@
 use std::path::Path;
 
 use super::frame::FrameAnalyzer;
-use super::{Analysis, AnalysisConfig, AnalysisError, analyze_frames};
+use super::{Analysis, AnalysisConfig, AnalysisError, analyze_owned_frames};
 use crate::decode::{DecodeOptions, PcmDecoder};
 use crate::ffprobe::probe_file;
 use crate::rational::Rational;
+
+// Analysis exposes all measurement frames. Keep that vector bounded even
+// when a file declares an extreme duration or the caller selects a tiny hop.
+const MAX_FILE_FRAMES: usize = 4_000_000;
 
 /// Which audio streams feed the analysis.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -21,20 +25,47 @@ fn decode_frames(
     input: &Path,
     options: DecodeOptions,
     config: &AnalysisConfig,
-) -> Result<Vec<super::frame::AudioFrame>, AnalysisError> {
-    let mut decoder = PcmDecoder::spawn(input, options)?;
+    frames: &mut Vec<super::AudioFrame>,
+) -> Result<(), AnalysisError> {
     let mut analyzer = FrameAnalyzer::new(options.sample_rate, config.frame)?;
-    let mut frames = Vec::new();
+    let mut decoder = PcmDecoder::spawn_aligned(input, options)?;
+    let mut chunk = Vec::new();
+    let mut start = 0;
     loop {
-        let chunk = decoder.read_chunk(8_192)?;
+        decoder.read_chunk_into(8_192, &mut chunk)?;
         if chunk.is_empty() {
             break;
         }
-        frames.extend(analyzer.push(&chunk));
+        let measured = analyzer.push(&chunk);
+        let count = measured.len();
+        merge_file_frames(frames, start, measured, MAX_FILE_FRAMES)?;
+        start += count;
     }
-    frames.extend(analyzer.finish());
+    merge_file_frames(frames, start, analyzer.finish(), MAX_FILE_FRAMES)?;
     decoder.finish()?;
-    Ok(frames)
+    Ok(())
+}
+
+fn merge_file_frames(
+    frames: &mut Vec<super::AudioFrame>,
+    start: usize,
+    chunk: Vec<super::AudioFrame>,
+    limit: usize,
+) -> Result<(), AnalysisError> {
+    if chunk.len() > limit - start {
+        return Err(AnalysisError::InvalidConfig(format!(
+            "file analysis exceeds {limit} measurement frames; increase the hop"
+        )));
+    }
+    let mut chunk = chunk.into_iter();
+    for (combined, other) in frames[start..].iter_mut().zip(&mut chunk) {
+        combined.rms_dbfs = combined.rms_dbfs.max(other.rms_dbfs);
+        combined.peak_dbfs = combined.peak_dbfs.max(other.peak_dbfs);
+        combined.duration = combined.duration.max(other.duration);
+        combined.window_duration = combined.window_duration.max(other.window_duration);
+    }
+    frames.extend(chunk);
+    Ok(())
 }
 
 /// Combines per-stream frames by taking the maximum RMS and peak at each hop.
@@ -63,7 +94,7 @@ pub fn combine_frames(
         let mut frame = *base;
         for stream in &streams[1..] {
             let other = &stream[index];
-            if other.start != base.start {
+            if other.start != base.start || other.duration != base.duration {
                 return Err(AnalysisError::StreamMismatch {
                     expected: first.len(),
                     actual: stream.len(),
@@ -93,6 +124,7 @@ pub fn analyze_file(
     decode_options: DecodeOptions,
     config: AnalysisConfig,
 ) -> Result<Analysis, AnalysisError> {
+    config.validate()?;
     let info = probe_file(input)?;
     // Check before spawning the decoder: ffmpeg's own message for a missing
     // stream (`Stream map '' matches no streams`) is opaque.
@@ -119,17 +151,15 @@ pub fn analyze_file(
         }
     };
 
-    let mut streams = Vec::with_capacity(indices.len());
+    let mut frames = Vec::new();
     for index in indices {
         let mut options = decode_options;
         options.audio_stream = Some(index);
-        streams.push(decode_frames(input, options, &config)?);
+        // Downmix before measurement so an interleaved stereo sample is
+        // never counted as two sequential points on the source timeline.
+        options.channels = 1;
+        decode_frames(input, options, &config, &mut frames)?;
     }
-    let frames = if streams.len() == 1 {
-        streams.remove(0)
-    } else {
-        combine_frames(&streams)?
-    };
 
     let mut config = config;
     if config.frame_rate.is_none() {
@@ -141,7 +171,7 @@ pub fn analyze_file(
             .map_or(Rational::ZERO, |frame| frame.start + frame.window_duration)
     });
 
-    analyze_frames(&frames, &config, duration, decode_options.sample_rate)
+    analyze_owned_frames(frames, &config, duration, decode_options.sample_rate)
 }
 
 #[cfg(test)]
@@ -178,6 +208,37 @@ mod tests {
     }
 
     #[test]
+    fn file_frame_limit_accepts_the_boundary_and_keeps_previous_frames() {
+        let first = frame(0, -10.0);
+        let next = frame(1, -20.0);
+        let mut frames = vec![first];
+        // Use two slots to exercise the same bound without large allocations.
+        merge_file_frames(&mut frames, 1, vec![next], 2).unwrap();
+        assert!(merge_file_frames(&mut frames, 2, vec![frame(2, -30.0)], 2).is_err());
+        assert_eq!(frames, [first, next]);
+    }
+
+    #[test]
+    fn stream_reduction_counts_overlapping_chunks_against_their_source_offset() {
+        let mut frames = vec![frame(0, -10.0), frame(1, -70.0), frame(2, -30.0)];
+        let allocation = frames.as_ptr();
+        // The second stream wins only at indices 1 and 2. Its final frame
+        // also extends the combined grid. Overlap uses existing slots.
+        merge_file_frames(&mut frames, 0, vec![frame(0, -80.0), frame(1, -5.0)], 4).unwrap();
+        assert_eq!(frames.as_ptr(), allocation);
+        merge_file_frames(&mut frames, 2, vec![frame(2, -15.0), frame(3, -40.0)], 4).unwrap();
+        assert_eq!(
+            frames,
+            [
+                frame(0, -10.0),
+                frame(1, -5.0),
+                frame(2, -15.0),
+                frame(3, -40.0)
+            ]
+        );
+    }
+
+    #[test]
     fn analyzes_a_real_wav_end_to_end() {
         use std::process::Command;
         if !crate::tool::is_available("ffmpeg") || !crate::tool::is_available("ffprobe") {
@@ -186,7 +247,7 @@ mod tests {
         }
         let directory = tempfile::tempdir().unwrap();
         let wav = directory.path().join("speech-silence.wav");
-        let status = Command::new("ffmpeg")
+        let status = crate::process::test_status(Command::new("ffmpeg")
             .args([
                 "-hide_banner",
                 "-loglevel",
@@ -208,8 +269,7 @@ mod tests {
                 "1",
                 "-y",
             ])
-            .arg(&wav)
-            .status()
+            .arg(&wav))
             .unwrap();
         assert!(status.success(), "ffmpeg could not create the test WAV");
 

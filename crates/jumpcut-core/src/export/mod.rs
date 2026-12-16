@@ -237,8 +237,17 @@ impl<'a> ExportContext<'a> {
     }
 
     /// All retained clips with their source and record positions.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the edit durations or record positions cannot be
+    /// represented as rational numbers.
     #[must_use]
     pub fn clips(&self) -> Vec<TimelineClip> {
+        self.checked_clips().expect("clip timing overflow")
+    }
+
+    fn checked_clips(&self) -> Option<Vec<TimelineClip>> {
         let mut cursor = Rational::ZERO;
         let mut clips = Vec::new();
         for (index, edit) in self
@@ -254,21 +263,59 @@ impl<'a> ExportContext<'a> {
                 crate::analysis::Edit::SpeedUp { speed, .. } => Some(*speed),
                 _ => None,
             };
+            let duration = span.end.checked_sub(span.start)?;
             let played = match speed {
-                Some(speed) => span.duration() / speed_ratio(speed),
-                None => span.duration(),
+                Some(speed) => duration.checked_div(speed_ratio(speed))?,
+                None => duration,
             };
+            let end = cursor.checked_add(played)?;
             clips.push(TimelineClip {
                 index,
                 source_start: span.start,
                 source_end: span.end,
                 record_start: cursor,
-                record_end: cursor + played,
+                record_end: end,
                 speed,
             });
-            cursor += played;
+            cursor = end;
         }
-        clips
+        Some(clips)
+    }
+
+    /// Project the exact edit durations onto an NLE record frame grid.
+    /// Carry rounding in the cumulative cursor and retain at least one
+    /// frame for each nonempty sped-up source span.
+    fn nle_clips(&self) -> Result<Vec<TimelineClip>, ExportError> {
+        let mut clips = self.checked_clips().ok_or_else(invalid_timeline)?;
+        let source_limit = self.nle_end_frames()?;
+        let mut cursor = 0_u64;
+        for clip in &mut clips {
+            let source_start = self.checked_frames(clip.source_start)?.min(source_limit);
+            let source_end = self.checked_frames(clip.source_end)?.min(source_limit);
+            let source_length = source_end
+                .checked_sub(source_start)
+                .ok_or_else(invalid_timeline)?;
+            clip.source_start = self.frame_time(source_start)?;
+            clip.source_end = self.frame_time(source_end)?;
+            if source_length == 0 {
+                continue;
+            }
+            let duration = if clip.speed.is_some() {
+                self.checked_frames(clip.record_end)?
+                    .saturating_sub(cursor)
+                    .clamp(1, source_length)
+            } else {
+                source_length
+            };
+            clip.record_start = self.frame_time(cursor)?;
+            cursor = cursor.checked_add(duration).ok_or_else(invalid_timeline)?;
+            clip.record_end = self.frame_time(cursor)?;
+        }
+        clips.retain(|clip| clip.source_start < clip.source_end);
+        for (index, clip) in clips.iter_mut().enumerate() {
+            clip.index = index;
+        }
+        Ok(clips)
     }
 
     /// File name of the referenced media, or `input` when unavailable.
@@ -302,7 +349,42 @@ impl<'a> ExportContext<'a> {
     /// Formats an exact duration as a frame count at the export frame rate.
     #[must_use]
     pub fn frames(&self, seconds: Rational) -> u64 {
-        u64::try_from(seconds.frame_count(self.frame_rate)).unwrap_or(0)
+        self.checked_frames(seconds).unwrap_or(0)
+    }
+
+    fn checked_frames(&self, seconds: Rational) -> Result<u64, ExportError> {
+        let frames = seconds
+            .checked_scaled_round(self.frame_rate.as_rational())
+            .and_then(|frames| u64::try_from(frames).ok())
+            .ok_or_else(invalid_timeline)?;
+        Ok(frames)
+    }
+
+    fn frame_time(&self, frames: u64) -> Result<Rational, ExportError> {
+        Rational::new(i128::from(frames), 1)
+            .ok()
+            .and_then(|frames| frames.checked_div(self.frame_rate.as_rational()))
+            .ok_or_else(invalid_timeline)
+    }
+
+    fn nle_end_frames(&self) -> Result<u64, ExportError> {
+        self.analysis
+            .plan
+            .timeline_end
+            .checked_mul(self.frame_rate.as_rational())
+            .and_then(|count| u64::try_from(count.floor()).ok())
+            .ok_or_else(invalid_timeline)
+    }
+
+    fn nle_source_offset(&self) -> Result<Rational, ExportError> {
+        let Some(tc) = self.source_timecode.as_ref() else {
+            return Ok(Rational::ZERO);
+        };
+        let offset = Rational::new(i128::from(tc.frames), 1)
+            .ok()
+            .and_then(|count| count.checked_div(tc.frame_rate.as_rational()))
+            .ok_or_else(invalid_timeline)?;
+        self.frame_time(self.checked_frames(offset)?)
     }
 
     /// Duration of one frame as rational seconds (`1001/30000s` for 29.97).
@@ -310,6 +392,10 @@ impl<'a> ExportContext<'a> {
     pub fn frame_duration(&self) -> Rational {
         Rational::ONE / self.frame_rate.as_rational()
     }
+}
+
+fn invalid_timeline() -> ExportError {
+    TimecodeError::InvalidComponent("unrepresentable export timeline boundary".to_owned()).into()
 }
 
 fn speed_ratio(speed: f64) -> Rational {
@@ -333,6 +419,10 @@ pub fn xml_escape(text: &str) -> String {
             '>' => escaped.push_str("&gt;"),
             '"' => escaped.push_str("&quot;"),
             '\'' => escaped.push_str("&apos;"),
+            '\t' => escaped.push_str("&#x9;"),
+            '\n' => escaped.push_str("&#xA;"),
+            '\r' => escaped.push_str("&#xD;"),
+            '\u{0}'..='\u{1F}' | '\u{FFFE}' | '\u{FFFF}' => escaped.push('\u{FFFD}'),
             _ => escaped.push(character),
         }
     }
@@ -357,14 +447,33 @@ pub fn absolute_path(path: &Path) -> PathBuf {
 #[must_use]
 pub fn file_url(path: &Path) -> String {
     let absolute = absolute_path(path);
+    #[cfg(windows)]
     let text = absolute.to_string_lossy().replace('\\', "/");
-    let with_root = if text.starts_with('/') {
-        text
-    } else {
-        format!("/{text}")
-    };
+    #[cfg(windows)]
+    let text = text.strip_prefix("//?/UNC/").map_or_else(
+        || text.strip_prefix("//?/").unwrap_or(&text).to_owned(),
+        |rest| format!("//{rest}"),
+    );
     let mut url = String::from("file://");
-    for byte in with_root.bytes() {
+    #[cfg(windows)]
+    let bytes = if let Some(authority) = text.strip_prefix("//") {
+        authority.as_bytes()
+    } else {
+        if !text.starts_with('/') {
+            url.push('/');
+        }
+        text.as_bytes()
+    };
+    #[cfg(unix)]
+    let bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        absolute.as_os_str().as_bytes()
+    };
+    #[cfg(not(any(unix, windows)))]
+    let text = absolute.to_string_lossy();
+    #[cfg(not(any(unix, windows)))]
+    let bytes = text.as_bytes();
+    for &byte in bytes {
         match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' | b':' => {
                 url.push(char::from(byte));
@@ -380,17 +489,29 @@ pub fn file_url(path: &Path) -> String {
 /// Escapes a path for a quoted ffmpeg concat-demuxer `file` directive.
 #[must_use]
 pub fn concat_path(path: &Path) -> String {
+    let Some(path) = checked_concat_path(path) else {
+        return String::new();
+    };
+    path
+}
+
+pub(crate) fn checked_concat_path(path: &Path) -> Option<String> {
     let absolute = absolute_path(path);
-    absolute
-        .to_string_lossy()
-        .replace('\\', "/")
-        .replace('\'', "'\\''")
+    let path = absolute.to_str()?;
+    if path.contains(['\r', '\n', '\0']) {
+        return None;
+    }
+    #[cfg(windows)]
+    let path = path.replace('\\', "/");
+    Some(path.replace('\'', "'\\''"))
 }
 
 /// Formats a duration with the precision ffmpeg's concat demuxer accepts.
 #[must_use]
 pub fn concat_seconds(seconds: Rational) -> String {
-    format!("{:.6}", seconds.to_f64())
+    let (whole, micros) = seconds.rounded_decimal_parts(1_000_000);
+    let sign = if seconds.is_negative() { "-" } else { "" };
+    format!("{sign}{whole}.{micros:06}")
 }
 
 /// Prefix used by generated EDL titles and timeline names.
@@ -402,6 +523,9 @@ pub const PRODUCT_NAME: &str = "jumpcut";
 ///
 /// Propagates timecode conversion errors from the selected exporter.
 pub fn export(context: &ExportContext<'_>, format: ExportFormat) -> Result<String, ExportError> {
+    if context.drop_frame {
+        Timecode::new(0, context.frame_rate, true)?;
+    }
     match format {
         ExportFormat::Fcpxml => fcpxml::export(context),
         ExportFormat::Premiere => premiere::export(context),
@@ -419,6 +543,77 @@ mod tests {
         AnalysisConfig, Dbfs, DetectionThresholds, FrameConfig, Margins, ThresholdSelection,
     };
     use crate::rational::FrameRate;
+
+    #[test]
+    fn concat_rounds_large_seconds_without_float_conversion() {
+        // 10^33 cannot be scaled by one million inside i128. The exact
+        // integer is still representable in ffconcat's text notation.
+        let value = Rational::new(10_i128.pow(33) + 1, 1).unwrap();
+        assert_eq!(
+            concat_seconds(value),
+            "1000000000000000000000000000000001.000000"
+        );
+        // 0.9999995 rounds to one second, including the carry for negatives.
+        let half_micro = Rational::new(-1_999_999, 2_000_000).unwrap();
+        assert_eq!(concat_seconds(half_micro), "-1.000000");
+    }
+
+    #[test]
+    fn every_export_rejects_drop_frame_on_pal() {
+        // Drop-frame depends on the exact NTSC rate, so 25 fps cannot
+        // use it even for formats that never format a SMPTE label.
+        // https://ffmpeg.org/doxygen/trunk/timecode_8c_source.html
+        let analysis = fixture();
+        let context = ExportContext::with_timecode(
+            Path::new("/media/fixture.mov"),
+            &analysis,
+            FrameRate::FPS_25,
+            true,
+        );
+        for format in ExportFormat::ALL {
+            assert!(matches!(
+                export(&context, format),
+                Err(ExportError::Timecode(TimecodeError::InvalidDropFrameRate(
+                    _
+                )))
+            ));
+        }
+    }
+
+    #[test]
+    fn xml_escapes_control_characters_and_preserves_attribute_whitespace() {
+        // XML 1.0 §§2.2 and 3.3.3 restrict controls and normalize literal
+        // attribute whitespace. Character references preserve tab and LF.
+        // https://www.w3.org/TR/xml/
+        assert_eq!(xml_escape("é\t\n\u{1}&"), "é&#x9;&#xA;�&amp;");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn posix_file_urls_preserve_literal_backslashes_and_path_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        // RFC 8089 Appendix E distinguishes Unix paths from DOS separators.
+        // URI percent encoding encodes each literal path byte.
+        // https://www.rfc-editor.org/rfc/rfc8089.html
+        let path = Path::new(std::ffi::OsStr::from_bytes(b"/media/a\\b-\xFF.mov"));
+        assert_eq!(file_url(path), "file:///media/a%5Cb-%FF.mov");
+        assert_eq!(concat_path(Path::new("/media/a\\b.mov")), "/media/a\\b.mov");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_file_urls_preserve_unc_authority_and_drive() {
+        // RFC 8089 Appendix E.2 and E.3 map drives and UNC paths to separate
+        // file URI components. https://www.rfc-editor.org/rfc/rfc8089.html
+        assert_eq!(
+            file_url(Path::new(r"\\server\share\été.mov")),
+            "file://server/share/%C3%A9t%C3%A9.mov"
+        );
+        assert_eq!(
+            file_url(Path::new(r"\\?\C:\media\a # b.mov")),
+            "file:///C:/media/a%20%23%20b.mov"
+        );
+    }
 
     /// Deterministic 7-second plan: keep 0..2, 3..5 and 6..7 at 30 fps.
     pub(crate) fn fixture() -> Analysis {
