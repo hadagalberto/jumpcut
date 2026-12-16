@@ -334,14 +334,42 @@ impl VideoInfo {
 
     /// Maps a ffprobe colour-space tag to an FCPXML `colorSpace` value.
     ///
+    /// FCPXML spells a colour space as `<primaries>-<transfer>-<matrix>
+    /// (<name>)` with ISO/IEC 23001-8 codes, so Rec. 601 has two values:
+    /// NTSC (`6-1-6`, SMPTE 170M primaries) and PAL (`5-1-6`, BT.470BG
+    /// primaries). The primaries tag decides between them when present,
+    /// otherwise the matrix tag does.
+    ///
     /// Returns `None` when the stream does not declare a recognised tag.
     #[must_use]
     pub fn fcp_color_space(&self) -> Option<String> {
         match self.color_space.as_deref()?.to_ascii_lowercase().as_str() {
             "bt709" | "rec709" => Some("1-1-1 (Rec. 709)".to_owned()),
-            "bt601" | "bt470bg" | "smpte170m" => Some("1-1-1 (Rec. 601)".to_owned()),
+            "bt601" | "bt470bg" | "smpte170m" => Some(self.rec601_color_space().to_owned()),
             "bt2020" | "bt2020nc" | "bt2020c" => Some("1-1-1 (Rec. 2020)".to_owned()),
             _ => None,
+        }
+    }
+
+    /// Rec. 601 NTSC or PAL, chosen by the primaries tag, then the matrix tag.
+    fn rec601_color_space(&self) -> &'static str {
+        const NTSC: &str = "6-1-6 (Rec. 601 (NTSC))";
+        const PAL: &str = "5-1-6 (Rec. 601 (PAL))";
+        let tag = self
+            .color_primaries
+            .as_deref()
+            .filter(|primaries| {
+                matches!(
+                    primaries.to_ascii_lowercase().as_str(),
+                    "bt470bg" | "smpte170m"
+                )
+            })
+            .or(self.color_space.as_deref())
+            .unwrap_or_default();
+        if tag.eq_ignore_ascii_case("bt470bg") {
+            PAL
+        } else {
+            NTSC
         }
     }
 
@@ -439,7 +467,16 @@ mod tests {
         assert_eq!(info.fcp_color_space().as_deref(), Some("1-1-1 (Rec. 709)"));
 
         info.color_space = Some("smpte170m".to_owned());
-        assert_eq!(info.fcp_color_space().as_deref(), Some("1-1-1 (Rec. 601)"));
+        assert_eq!(
+            info.fcp_color_space().as_deref(),
+            Some("6-1-6 (Rec. 601 (NTSC))")
+        );
+
+        info.color_space = Some("bt470bg".to_owned());
+        assert_eq!(
+            info.fcp_color_space().as_deref(),
+            Some("5-1-6 (Rec. 601 (PAL))")
+        );
 
         info.color_space = Some("BT2020NC".to_owned());
         assert_eq!(info.fcp_color_space().as_deref(), Some("1-1-1 (Rec. 2020)"));
@@ -447,5 +484,36 @@ mod tests {
         info.color_space = Some("something-new".to_owned());
         assert_eq!(info.fcp_color_space(), None);
         assert_eq!(info.fcp_color_space_or_default(), "1-1-1 (Rec. 709)");
+    }
+
+    #[test]
+    fn rec601_uses_the_primaries_tag_to_pick_ntsc_or_pal() {
+        // FCPXML codes are <primaries>-<transfer>-<matrix> (ISO/IEC 23001-8);
+        // a PAL source often carries the SMPTE 170M matrix with BT.470BG
+        // primaries, and the primaries decide which Rec. 601 variant it is.
+        let mut info = video(720, 576);
+        info.color_space = Some("smpte170m".to_owned());
+        info.color_primaries = Some("bt470bg".to_owned());
+        assert_eq!(
+            info.fcp_color_space().as_deref(),
+            Some("5-1-6 (Rec. 601 (PAL))")
+        );
+
+        let mut info = video(720, 486);
+        info.color_space = Some("bt470bg".to_owned());
+        info.color_primaries = Some("smpte170m".to_owned());
+        assert_eq!(
+            info.fcp_color_space().as_deref(),
+            Some("6-1-6 (Rec. 601 (NTSC))")
+        );
+
+        // An unrelated primaries tag falls back to the matrix tag.
+        let mut info = video(720, 576);
+        info.color_space = Some("bt470bg".to_owned());
+        info.color_primaries = Some("unknown".to_owned());
+        assert_eq!(
+            info.fcp_color_space().as_deref(),
+            Some("5-1-6 (Rec. 601 (PAL))")
+        );
     }
 }
